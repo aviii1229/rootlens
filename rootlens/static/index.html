@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RootLens — on-call root cause</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">◎</span> RootLens <small>on-call root-cause assistant</small></div>
+  <div id="status" class="pill">connecting…</div>
+  <div class="meta" id="meta"></div>
+</header>
+
+<main>
+  <section class="col left">
+    <div class="card">
+      <h2>Service map <small id="topo-src"></small></h2>
+      <svg id="topo" viewBox="0 0 520 380"></svg>
+      <div class="legend"><span class="dot healthy"></span>healthy <span class="dot anomalous"></span>anomalous
+        <span class="dot root"></span>root cause <span class="dot idle"></span>idle/learning</div>
+    </div>
+    <div class="card">
+      <h2>Live log streams</h2>
+      <table id="svc-table"><thead><tr><th>Service</th><th>Version</th><th>req / 4s</th><th>Errors</th><th>p95 ms</th><th>State</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card demo">
+      <h2>Demo controls <small>break the system on purpose</small></h2>
+      <div id="scenarios"></div>
+      <p class="hint">The analyzer cannot see these buttons; it only reads service logs, the architecture PDF and the runbook PDFs.</p>
+    </div>
+  </section>
+
+  <section class="col right">
+    <div class="card" id="incident-card">
+      <div id="no-incident"><h2>No active incident</h2><p class="muted" id="watching"></p></div>
+      <div id="incident" hidden>
+        <div class="inc-head">
+          <div>
+            <div class="label">Root cause</div>
+            <div class="root" id="inc-root"></div>
+            <div class="muted" id="inc-sub"></div>
+          </div>
+          <div class="kpis">
+            <div class="kpi"><div class="v" id="k-ttd">–</div><div class="l">failure → diagnosis</div></div>
+            <div class="kpi"><div class="v" id="k-conf">–</div><div class="l">confidence</div></div>
+            <div class="kpi"><div class="v" id="k-users">–</div><div class="l">users affected</div></div>
+          </div>
+        </div>
+        <div class="loud" id="inc-loud"></div>
+        <h3>Evidence</h3><ul id="inc-evidence"></ul>
+        <h3>Blast radius</h3><div id="inc-blast"></div>
+        <h3>Candidate ranking</h3><div id="inc-rank"></div>
+        <h3>Suggested fix</h3><div id="inc-plan"></div>
+        <h3>Timeline</h3><ol id="inc-timeline"></ol>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Resolved incidents <a href="/api/report" target="_blank" class="link">open report</a></h2>
+      <table id="hist"><thead><tr><th>Injected</th><th>Diagnosed</th><th>Correct</th><th>Diagnosis (s)</th><th>Fix</th><th>Recovery (s)</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="card">
+      <h2>Knowledge read from PDFs</h2>
+      <div id="kb"></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="confirm">
+  <h2>Run this fix?</h2>
+  <pre id="confirm-cmd"></pre>
+  <p id="confirm-impact"></p>
+  <div class="btns"><button id="confirm-no" class="ghost">Cancel</button><button id="confirm-yes" class="danger">Yes, run it</button></div>
+</dialog>
+<div id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,109 @@
+"""Dashboard + API. Start everything with:  python -m rootlens"""
+import asyncio
+import json
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from rootlens.config import DOCS_DIR
+from rootlens.runtime import Runtime
+
+STATIC = Path(__file__).parent / "static"
+rt: Runtime | None = None
+
+
+@asynccontextmanager
+async def lifespan(app):
+    global rt
+    rt = Runtime()
+    rt.start()
+    try:
+        yield
+    finally:
+        rt.stop()
+
+
+app = FastAPI(title="RootLens", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.mount("/docs-files", StaticFiles(directory=DOCS_DIR), name="docs")
+
+
+def _json(obj):
+    return json.dumps(obj, default=str)
+
+
+@app.get("/")
+def index():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/api/state")
+def state():
+    return json.loads(_json(rt.state()))
+
+
+@app.get("/api/stream")
+async def stream(request: Request):
+    async def gen():
+        while not rt._stop.is_set() and not await request.is_disconnected():
+            yield f"data: {_json(rt.state())}\n\n"
+            await asyncio.sleep(0.5)
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@app.post("/api/plan/{plan_id}/approve")
+def approve(plan_id: str):
+    ok, msg = rt.executor.approve(plan_id)
+    if not ok:
+        raise HTTPException(409, msg)
+    return {"ok": True, "message": msg}
+
+
+@app.post("/api/plan/{plan_id}/reject")
+def reject(plan_id: str):
+    ok, msg = rt.executor.reject(plan_id)
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/break/{scenario}")
+def break_it(scenario: str):
+    if rt.engine.incident is not None:
+        raise HTTPException(409, "Resolve the open incident first.")
+    try:
+        rt.break_system(scenario)
+    except KeyError:
+        raise HTTPException(404, f"unknown scenario {scenario}")
+    return {"ok": True}
+
+
+def _t(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3] if ts else "-"
+
+
+@app.get("/api/report", response_class=PlainTextResponse)
+def report():
+    s = rt.state()
+    incs = s["resolved"] + ([s["incident"]] if s["incident"] else [])
+    out = ["# RootLens incident report", f"Generated {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
+    out += ["| # | Injected failure | Diagnosed root | Correct | Failure -> diagnosis (s) | Fix | Fix -> recovered (s) |",
+            "|---|---|---|---|---|---|---|"]
+    for n, i in enumerate(incs, 1):
+        out.append(f"| {n} | {i.get('injected', {}).get('scenario', '-')} | {i['root']} | "
+                   f"{'yes' if i.get('correct') else 'no' if 'correct' in i else '-'} | "
+                   f"{i.get('time_to_diagnosis_s', '-')} | {(i.get('plan') or {}).get('command', '-')} | "
+                   f"{i.get('time_to_recovery_s', '-')} |")
+    for n, i in enumerate(incs, 1):
+        out += ["", f"## Incident {n}: {i['root']} ({i['status']})", "", "Evidence:"]
+        out += [f"- {e}" for e in i["evidence"]]
+        b = i["blast"]
+        out += ["", f"Blast radius: services {', '.join(b['affected_services']) or 'none'}; "
+                    f"{b['users_affected']} users affected; {b['failed_requests']} failed requests", "", "Timeline:"]
+        out += [f"- {_t(e['ts'])} {e['text']}" for e in i["timeline"]]
+    out += ["", "## Approval audit"] + [f"- {_t(a['ts'])} {a['decision']} {a.get('command', a['plan'])} by {a['by']}"
+                                        for a in s["audit"]]
+    return "\n".join(out)

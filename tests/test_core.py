@@ -1,0 +1,272 @@
+"""Fast unit tests: no services are started. Run:  python -m pytest -q"""
+import json
+import random
+import socket
+import sys
+import threading
+import time
+from datetime import datetime
+
+import pytest
+
+from rootlens import docsgen
+from rootlens.analyzer.engine import Engine
+from rootlens.analyzer.knowledge import load_runbooks, parse_architecture_pdf
+from rootlens.analyzer.remediation import Executor, build_plan
+from rootlens.config import SERVICES, get_start_timeout
+from rootlens.platform import orchestrator
+from rootlens.platform.orchestrator import Orchestrator, PortInUseError, check_ports, is_port_busy
+
+
+@pytest.fixture(scope="session")
+def docs(tmp_path_factory):
+    d = tmp_path_factory.mktemp("docs")
+    docsgen.make_architecture(d / "architecture.pdf")
+    docsgen.make_runbooks(d / "runbooks")
+    return parse_architecture_pdf(d / "architecture.pdf"), load_runbooks(d / "runbooks")
+
+
+def test_diagram_pdf_gives_exact_topology(docs):
+    topo, _ = docs
+    truth = sorted((a, b) for a, v in SERVICES.items() for b in v["deps"])
+    assert topo.edges == truth
+    assert topo.upstream_closure("ledger") == {"payments", "orders", "gateway"}
+
+
+def test_runbooks_parsed(docs):
+    _, ix = docs
+    assert {r.action for r in ix.runbooks} >= {"rollback payments", "restart inventory", "restart auth"}
+
+
+# ------------------------------------------------------------ synthetic logs
+class Sim:
+    """Feeds the engine synthetic logs with a fake clock (no processes)."""
+
+    def __init__(self, topo):
+        self.t = 1_000_000.0
+        self.eng = Engine(topo, clock=lambda: self.t)
+        self.fault = None
+        self.rng = random.Random(1)
+        for s, v in {"payments": "1.4.2"}.items():
+            self.eng.add({"ts": self.t, "service": s, "version": v, "event": "start", "msg": "start"})
+
+    def ev(self, svc, status=200, lat=10, **kw):
+        self.eng.add({"ts": self.t, "service": svc, "status": status, "latency_ms": lat,
+                      "user": f"u{self.rng.randint(1, 50)}", "endpoint": kw.pop("endpoint", "/x"),
+                      "msg": kw.pop("msg", "ok"), "level": "ERROR" if status >= 500 else "INFO", **kw})
+
+    def request(self):
+        f, path = self.fault, self.rng.choice(["/checkout", "/browse"])
+        chain = ["auth", "orders", "inventory", "payments", "ledger"] if path == "/checkout" else ["auth", "inventory"]
+        if f == "auth_crash":
+            self.ev("gateway", 502, 3, endpoint=path, kind="dependency_error", dependency="auth",
+                    dep_error="connection_refused", msg="connect to auth failed")
+            return
+        for s in chain:
+            if f == "ledger_slow" and s == "ledger":
+                self.ev("ledger", 200, 1500)
+                self.eng.add({"ts": self.t, "service": "ledger", "level": "WARN", "msg": "slow fsync took 1500 ms"})
+                self.ev("payments", 504, 800, kind="dependency_error", dependency="ledger", dep_error="timeout")
+                self.ev("orders", 502, 820, kind="dependency_error", dependency="payments", dep_error="upstream_5xx")
+                self.ev("gateway", 502, 830, endpoint=path, kind="dependency_error", dependency="orders",
+                        dep_error="upstream_5xx")
+                return
+            if f == "pay_bug" and s == "payments" and self.rng.random() < 0.65:
+                self.ev("payments", 500, 5, kind="unhandled_exception", msg="KeyError: 'currency'")
+                self.ev("orders", 502, 8, kind="dependency_error", dependency="payments", dep_error="upstream_5xx")
+                self.ev("gateway", 502, 9, endpoint=path, kind="dependency_error", dependency="orders",
+                        dep_error="upstream_5xx")
+                return
+            self.ev(s)
+        self.ev("gateway", 200, 40, endpoint=path)
+
+    def run(self, seconds, rps=15):
+        for _ in range(int(seconds * 2)):
+            for _ in range(rps // 2):
+                self.request()
+                self.t += 0.5 / (rps // 2)
+            self.eng.tick()
+
+
+@pytest.mark.parametrize("fault,root", [("ledger_slow", "ledger"), ("pay_bug", "payments"),
+                                        ("auth_crash", "auth")])
+def test_root_cause_not_loudest(docs, fault, root):
+    topo, ix = docs
+    sim = Sim(topo)
+    sim.run(20)
+    assert sim.eng.incident is None, "false alarm on healthy traffic"
+    if fault == "pay_bug":
+        sim.eng.add({"ts": sim.t, "service": "payments", "version": "2.0.0", "event": "start", "msg": "start"})
+    sim.fault = fault
+    sim.run(6)
+    inc = sim.eng.incident
+    assert inc is not None and inc.root == root
+    assert inc.loudest["service"] != root          # gateway/orders are louder
+    assert "gateway" in inc.blast["affected_services"]
+    plan = build_plan(inc, ix, {"payments": "2.0.0"})
+    expected = {"ledger_slow": "restart ledger", "pay_bug": "rollback payments --to 1.4.2",
+                "auth_crash": "restart auth"}[fault]
+    assert plan["command"].endswith(expected)
+
+
+def test_no_fix_without_matching_approval(docs):
+    topo, ix = docs
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+
+    class FakeOrch:
+        calls = []
+        def restart(self, s): self.calls.append(("restart", s))
+        def rollback(self, s, v): self.calls.append(("rollback", s, v))
+
+    orch = FakeOrch()
+    inc = sim.eng.incident
+    inc.plan = build_plan(inc, ix, {})
+    ex = Executor(orch, sim.eng)
+    ok, _ = ex.approve("not-the-current-plan")
+    assert not ok and orch.calls == []          # stale/unknown plan id is refused
+    ok, _ = ex.reject(inc.plan["id"])
+    assert orch.calls == []                     # rejecting runs nothing
+    ok, _ = ex.approve(inc.plan["id"])
+    assert ok
+    import time
+    time.sleep(0.2)
+    assert orch.calls == [("restart", "ledger")]
+
+
+def test_check_ports_detects_busy_socket():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        assert is_port_busy(port)
+        with pytest.raises(PortInUseError) as exc_info:
+            check_ports([port])
+        msg = str(exc_info.value)
+        assert str(port) in msg
+        if sys.platform == "win32":
+            assert "netstat" in msg and "taskkill" in msg
+        else:
+            assert "lsof" in msg
+
+    assert not is_port_busy(port)
+    check_ports([port])
+
+
+def test_orchestrator_start_all_refuses_busy_port(monkeypatch, tmp_path):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        busy_port = s.getsockname()[1]
+        monkeypatch.setattr(orchestrator, "SERVICES", {"svc": {"port": busy_port, "deps": []}})
+        orch = Orchestrator(tmp_path)
+        with pytest.raises(PortInUseError) as exc_info:
+            orch.start_all()
+        assert str(busy_port) in str(exc_info.value)
+        assert orch.procs == {}
+
+
+def test_start_timeout_env_var(monkeypatch):
+    monkeypatch.delenv("RL_START_TIMEOUT", raising=False)
+    assert get_start_timeout() == (45.0 if sys.platform == "win32" else 20.0)
+    monkeypatch.setenv("RL_START_TIMEOUT", "12.5")
+    assert get_start_timeout() == 12.5
+    monkeypatch.setenv("RL_START_TIMEOUT", "0")
+    with pytest.raises(ValueError):
+        get_start_timeout()
+
+
+def test_concurrent_snapshot_and_approve(docs):
+    topo, ix = docs
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+
+    class SlowOrch:
+        def __init__(self):
+            self.calls = []
+
+        def restart(self, s):
+            time.sleep(0.05)
+            self.calls.append(("restart", s))
+
+        def rollback(self, s, v):
+            self.calls.append(("rollback", s, v))
+
+    orch = SlowOrch()
+    with sim.eng.lock:
+        inc = sim.eng.incident
+        inc.plan = build_plan(inc, ix, {})
+    plan_id = inc.plan["id"]
+    ex = Executor(orch, sim.eng)
+
+    errors = []
+    approved = []
+    stop = threading.Event()
+
+    def snap_worker():
+        try:
+            while not stop.is_set():
+                snap = sim.eng.snapshot()
+                json.dumps(snap)
+        except Exception as e:
+            errors.append(e)
+
+    def plan_worker():
+        try:
+            while not stop.is_set():
+                with sim.eng.lock:
+                    cur = sim.eng.incident
+                    if cur is not None and cur.status == "open":
+                        cur.plan = build_plan(cur, ix, {})
+                time.sleep(0.001)
+        except Exception as e:
+            errors.append(e)
+
+    def approve_worker():
+        try:
+            ok, _ = ex.approve(plan_id)
+            approved.append(ok)
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=snap_worker) for _ in range(4)]
+    threads += [threading.Thread(target=plan_worker)]
+    threads += [threading.Thread(target=approve_worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.15)
+    stop.set()
+    for t in threads:
+        t.join(timeout=2)
+
+    assert errors == []
+    assert approved.count(True) == 1
+    assert orch.calls == [("restart", "ledger")]
+
+
+def test_deploy_evidence_wording(docs):
+    topo, _ = docs
+    sim = Sim(topo)
+    sim.run(20)
+    deploy_ts = sim.t
+    sim.eng.add({"ts": deploy_ts, "service": "payments", "version": "2.0.0", "event": "start", "msg": "start"})
+    sim.fault = "pay_bug"
+    sim.run(6)
+    when = datetime.fromtimestamp(deploy_ts).strftime("%H:%M:%S")
+    assert sim.eng.incident.evidence[0] == (
+        f"payments was deployed 1.4.2 -> 2.0.0 at {when}; errors began immediately after"
+    )
+
+    sim2 = Sim(topo)
+    sim2.run(20)
+    deploy_ts2 = sim2.t
+    sim2.eng.add({"ts": deploy_ts2, "service": "payments", "version": "2.0.0", "event": "start", "msg": "start"})
+    sim2.run(2.5)
+    sim2.fault = "pay_bug"
+    sim2.run(6)
+    assert "before the first error" in sim2.eng.incident.evidence[0]
+    assert "errors began immediately after" not in sim2.eng.incident.evidence[0]
