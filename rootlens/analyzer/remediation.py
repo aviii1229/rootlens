@@ -68,8 +68,9 @@ def _plan_id(inc_id, plan):
 class Executor:
     """Runs an approved plan against the orchestrator, in a background thread."""
 
-    def __init__(self, orchestrator, engine):
+    def __init__(self, orchestrator, engine, on_audit=None):
         self.orch, self.engine = orchestrator, engine
+        self.on_audit = on_audit
         self.audit = []   # every approval / rejection / execution, for the report
 
     def approve(self, plan_id: str, approver: str = "on-call engineer"):
@@ -87,8 +88,11 @@ class Executor:
             inc.status = "fixing"
             inc.fix_started_at = time.time()
             inc.timeline.append((inc.fix_started_at, f"Fix approved by {approver}: {plan['command']}"))
-            self.audit.append({"ts": inc.fix_started_at, "incident": inc.id, "plan": plan["id"],
-                               "decision": "approved", "by": approver, "command": plan["command"]})
+            entry = {"ts": inc.fix_started_at, "incident": inc.id, "plan": plan["id"],
+                     "decision": "approved", "by": approver, "command": plan["command"]}
+            self.audit.append(entry)
+        if self.on_audit:
+            self.on_audit(dict(entry))
         threading.Thread(target=self._run, args=(inc, plan), daemon=True).start()
         return True, "Approved. Executing."
 
@@ -96,10 +100,13 @@ class Executor:
         with self.engine.lock:
             inc = self.engine.incident
             now = time.time()
-            self.audit.append({"ts": now, "incident": inc.id if inc else None, "plan": plan_id,
-                               "decision": "rejected", "by": approver})
+            entry = {"ts": now, "incident": inc.id if inc else None, "plan": plan_id,
+                     "decision": "rejected", "by": approver}
+            self.audit.append(entry)
             if inc:
                 inc.timeline.append((now, f"Plan {plan_id} rejected by {approver}"))
+        if self.on_audit:
+            self.on_audit(dict(entry))
         return True, "Rejected. Nothing was run."
 
     def _run(self, inc, plan):

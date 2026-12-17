@@ -1,7 +1,8 @@
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmtT = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false }) + "." + String(Math.floor((ts % 1) * 1000)).padStart(3, "0");
-let S = null, pendingPlan = null, layout = null;
+const fmtRun = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString([], { hour12: false }) : "-";
+let S = null, pendingPlan = null, pendingAction = "approve", layout = null;
 
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), 4000); }
 
@@ -130,6 +131,7 @@ function drawPlan(inc) {
     };
     const a = $("#btn-approve");
     if (a) a.onclick = () => {
+      pendingAction = "approve";
       pendingPlan = p.id; $("#confirm-cmd").textContent = p.command;
       $("#confirm-impact").textContent = p.changes + " " + p.impact;
       $("#confirm-token").value = getToken();
@@ -140,9 +142,9 @@ function drawPlan(inc) {
 }
 
 function drawHistory() {
-  $("#hist tbody").innerHTML = S.resolved.slice().reverse().map((i) => `<tr><td>${esc(i.injected?.scenario || "-")}</td><td><b>${esc(i.root)}</b></td>
+  $("#hist tbody").innerHTML = S.resolved.slice().reverse().map((i) => `<tr><td>${esc(fmtRun(i.run_started_at))}</td><td>${esc(i.injected?.scenario || "-")}</td><td><b>${esc(i.root)}</b></td>
     <td>${i.correct === undefined ? "-" : i.correct ? "✅" : "❌"}</td><td class="num">${i.time_to_diagnosis_s ?? "-"}</td>
-    <td>${esc(i.plan?.command || "-")}</td><td class="num">${i.time_to_recovery_s ?? "-"}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">none yet</td></tr>`;
+    <td>${esc(i.plan?.command || "-")}</td><td class="num">${i.time_to_recovery_s ?? "-"}</td></tr>`).join("") || `<tr><td colspan="7" class="muted">none yet</td></tr>`;
 }
 
 function drawKB() {
@@ -177,12 +179,22 @@ function render() {
 
 function onState(s) { S = s; render(); }
 
+$("#btn-clear-hist").onclick = () => {
+  pendingAction = "clear";
+  pendingPlan = null;
+  $("#confirm-cmd").textContent = "Clear all stored resolved incidents and audit history";
+  $("#confirm-impact").textContent = "Removes persisted history from the local database.";
+  $("#confirm-token").value = getToken();
+  $("#confirm-token-note").textContent = S.approval_protected === false ? "(optional — approval not protected)" : "(required)";
+  $("#confirm").showModal();
+};
 $("#confirm-no").onclick = () => $("#confirm").close();
 $("#confirm-yes").onclick = async () => {
   const tok = $("#confirm-token").value.trim();
   saveToken(tok);
   $("#confirm").close();
-  try { toast((await post(`/api/plan/${pendingPlan}/approve`, tok)).message); } catch (e) { toast(e.message); }
+  const url = pendingAction === "clear" ? "/api/history/clear" : `/api/plan/${pendingPlan}/approve`;
+  try { toast((await post(url, tok)).message); } catch (e) { toast(e.message); }
 };
 
 const es = new EventSource("/api/stream");

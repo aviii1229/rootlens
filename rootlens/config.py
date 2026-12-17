@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / "runtime" / "logs"
+DB_PATH = ROOT / "runtime" / "rootlens.db"
 CHAOS_LOG = ROOT / "runtime" / "chaos_events.jsonl"   # demo-only; analyzer never reads it
 DOCS_DIR = ROOT / "docs"
 

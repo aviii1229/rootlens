@@ -96,8 +96,19 @@ def break_it(scenario: str):
     return {"ok": True}
 
 
+@app.post("/api/history/clear")
+def clear_history(x_approver_token: str | None = Header(default=None, alias="X-Approver-Token")):
+    approver = _require_approver(x_approver_token)
+    rt.clear_history()
+    return {"ok": True, "message": f"History cleared by {approver}."}
+
+
 def _t(ts):
     return datetime.fromtimestamp(ts).strftime("%H:%M:%S.%f")[:-3] if ts else "-"
+
+
+def _run_t(ts):
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
 
 
 @app.get("/api/report", response_class=PlainTextResponse)
@@ -105,20 +116,22 @@ def report():
     s = rt.state()
     incs = s["resolved"] + ([s["incident"]] if s["incident"] else [])
     out = ["# RootLens incident report", f"Generated {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
-    out += ["| # | Injected failure | Diagnosed root | Correct | Failure -> diagnosis (s) | Fix | Fix -> recovered (s) |",
-            "|---|---|---|---|---|---|---|"]
+    out += ["| # | Run | Injected failure | Diagnosed root | Correct | Failure -> diagnosis (s) | Fix | Fix -> recovered (s) |",
+            "|---|---|---|---|---|---|---|---|"]
     for n, i in enumerate(incs, 1):
-        out.append(f"| {n} | {i.get('injected', {}).get('scenario', '-')} | {i['root']} | "
-                   f"{'yes' if i.get('correct') else 'no' if 'correct' in i else '-'} | "
+        out.append(f"| {n} | {_run_t(i.get('run_started_at'))} | {i.get('injected', {}).get('scenario', '-')} | "
+                   f"{i['root']} | {'yes' if i.get('correct') else 'no' if 'correct' in i else '-'} | "
                    f"{i.get('time_to_diagnosis_s', '-')} | {(i.get('plan') or {}).get('command', '-')} | "
                    f"{i.get('time_to_recovery_s', '-')} |")
     for n, i in enumerate(incs, 1):
-        out += ["", f"## Incident {n}: {i['root']} ({i['status']})", "", "Evidence:"]
+        out += ["", f"## Incident {n}: {i['root']} ({i['status']}, run {_run_t(i.get('run_started_at'))})", "", "Evidence:"]
         out += [f"- {e}" for e in i["evidence"]]
         b = i["blast"]
         out += ["", f"Blast radius: services {', '.join(b['affected_services']) or 'none'}; "
                     f"{b['users_affected']} users affected; {b['failed_requests']} failed requests", "", "Timeline:"]
         out += [f"- {_t(e['ts'])} {e['text']}" for e in i["timeline"]]
-    out += ["", "## Approval audit"] + [f"- {_t(a['ts'])} {a['decision']} {a.get('command', a['plan'])} by {a['by']}"
-                                        for a in s["audit"]]
+    out += ["", "## Approval audit"] + [
+        f"- {_t(a['ts'])} [run {_run_t(a.get('run_started_at'))}] {a['decision']} {a.get('command', a['plan'])} by {a['by']}"
+        for a in s["audit"]
+    ]
     return "\n".join(out)

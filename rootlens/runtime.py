@@ -13,18 +13,19 @@ import weakref
 
 from pathlib import Path
 
-from rootlens.analyzer.engine import Engine
+from rootlens.analyzer.engine import Engine, _inc
 from rootlens.analyzer.ingest import LogIngestor
 from rootlens.analyzer.knowledge import IMAGE_EXTS, load_architecture, load_runbooks
 from rootlens.analyzer.remediation import Executor, build_plan
-from rootlens.config import CHAOS_LOG, DOCS_DIR, LOG_DIR, get_approvers
+from rootlens.config import CHAOS_LOG, DB_PATH, DOCS_DIR, LOG_DIR, get_approvers
 from rootlens.platform.loadgen import LoadGenerator
 from rootlens.platform.orchestrator import Orchestrator
 from rootlens.platform.scenarios import SCENARIOS, inject
+from rootlens.storage import Storage
 
 
 class Runtime:
-    def __init__(self, rps: float = 15.0):
+    def __init__(self, rps: float = 15.0, db_path: Path | None = None):
         has_arch = (DOCS_DIR / "architecture.pdf").exists() or any(
             (DOCS_DIR / f"architecture{ext}").exists() for ext in IMAGE_EXTS
         )
@@ -35,7 +36,12 @@ class Runtime:
         self.runbooks = load_runbooks(DOCS_DIR / "runbooks")
         self.engine = Engine(self.topology)
         self.orch = Orchestrator(LOG_DIR)
-        self.executor = Executor(self.orch, self.engine)
+        self.storage = Storage(db_path if db_path is not None else DB_PATH)
+        self.run_started_at = time.time()
+        self._prior_resolved = self.storage.load_incidents(50)
+        self._prior_audit = self.storage.load_audit(50)
+        self._saved_resolved_count = 0
+        self.executor = Executor(self.orch, self.engine, on_audit=self._on_audit)
         self.ingestor = LogIngestor(LOG_DIR, self.engine.add)
         self.loadgen = LoadGenerator(rps=rps)
         self.started_at = None
@@ -45,24 +51,52 @@ class Runtime:
         ref = weakref.ref(self)
         atexit.register(lambda r=ref: (rt := r()) is not None and rt.stop())
 
+    def _on_audit(self, rec: dict):
+        rec["run_started_at"] = self.run_started_at
+        self.storage.save_audit(rec, self.run_started_at)
+
+    def _enrich_incident(self, inc: dict, chaos: list[dict]):
+        inc.setdefault("run_started_at", self.run_started_at)
+        before = [c for c in chaos if c["ts"] <= inc["diagnosed_at"]]
+        if before:
+            c = before[-1]
+            inc["injected"] = c
+            inc["time_to_diagnosis_s"] = round(inc["diagnosed_at"] - c["ts"], 2)
+            inc["correct"] = c["expected_root"] == inc["root"]
+        if inc.get("recovered_at") and inc.get("fix_started_at"):
+            inc["time_to_recovery_s"] = round(inc["recovered_at"] - inc["fix_started_at"], 2)
+
     def start(self):
         shutil.rmtree(LOG_DIR, ignore_errors=True)
         CHAOS_LOG.unlink(missing_ok=True)
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.run_started_at = time.time()
+        self._prior_resolved = self.storage.load_incidents(50)
+        self._prior_audit = self.storage.load_audit(50)
+        self._saved_resolved_count = 0
         self.orch.start_all()
         self.ingestor.start()
         self.loadgen.start()
-        self.started_at = time.time()
+        self.started_at = self.run_started_at
         threading.Thread(target=self._loop, daemon=True, name="engine").start()
 
     def _loop(self):
         while not self._stop.is_set():
             t = time.perf_counter()
+            newly_resolved = []
             with self.engine.lock:
                 self.engine.tick()
                 inc = self.engine.incident
                 if inc is not None and inc.status == "open":
                     inc.plan = build_plan(inc, self.runbooks, self.orch.versions)
+                while self._saved_resolved_count < len(self.engine.resolved):
+                    newly_resolved.append(_inc(self.engine.resolved[self._saved_resolved_count]))
+                    self._saved_resolved_count += 1
+            if newly_resolved:
+                chaos = self.chaos_events()
+                for item in newly_resolved:
+                    self._enrich_incident(item, chaos)
+                    self.storage.save_incident(item, self.run_started_at)
             time.sleep(max(0.0, 0.5 - (time.perf_counter() - t)))
 
     def stop(self):
@@ -74,6 +108,16 @@ class Runtime:
         self.loadgen.stop()
         self.ingestor.stop()
         self.orch.stop_all()
+        self.storage.close()
+
+    def clear_history(self):
+        self.storage.clear()
+        with self.engine.lock:
+            self._prior_resolved = []
+            self._prior_audit = []
+            self.engine.resolved.clear()
+            self.executor.audit.clear()
+            self._saved_resolved_count = 0
 
     def break_system(self, scenario: str):
         if scenario not in SCENARIOS:
@@ -88,21 +132,19 @@ class Runtime:
     def state(self):
         with self.engine.lock:
             snap = self.engine.snapshot()
-            audit = list(self.executor.audit[-20:])
+            current_audit = [dict(a, run_started_at=a.get("run_started_at", self.run_started_at))
+                             for a in self.executor.audit[-20:]]
+            prior_resolved = [dict(i) for i in self._prior_resolved]
+            prior_audit = [dict(a) for a in self._prior_audit]
         chaos = self.chaos_events()
         for inc in [snap["incident"], *snap["resolved"]]:
             if not inc:
                 continue
-            before = [c for c in chaos if c["ts"] <= inc["diagnosed_at"]]
-            if before:
-                c = before[-1]
-                inc["injected"] = c
-                inc["time_to_diagnosis_s"] = round(inc["diagnosed_at"] - c["ts"], 2)
-                inc["correct"] = c["expected_root"] == inc["root"]
-            if inc.get("recovered_at") and inc.get("fix_started_at"):
-                inc["time_to_recovery_s"] = round(inc["recovered_at"] - inc["fix_started_at"], 2)
+            self._enrich_incident(inc, chaos)
+        snap["resolved"] = (prior_resolved + snap["resolved"])[-50:]
         snap.update({
             "now": time.time(),
+            "run_started_at": self.run_started_at,
             "uptime": round(time.time() - self.started_at, 1) if self.started_at else 0,
             "warming_up": bool(self.started_at and time.time() - self.started_at < 15),
             "topology": {"services": self.topology.services, "edges": self.topology.edges,
@@ -119,7 +161,7 @@ class Runtime:
             "streams": self.ingestor.streams, "lines_ingested": self.ingestor.lines,
             "scenarios": {k: {"title": v["title"], "description": v["description"]}
                           for k, v in SCENARIOS.items()},
-            "audit": audit,
+            "audit": (prior_audit + current_audit)[-50:],
             "approval_protected": bool(get_approvers()),
         })
         return snap

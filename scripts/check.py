@@ -1,6 +1,7 @@
 """Single verification command: byte-compile, unit tests, and 60s smoke run."""
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -22,28 +23,29 @@ def _smoke_run(timeout_s: float = 60.0, scenario: str = "inventory-db-pool") -> 
     print(f"==> smoke run ({scenario}, max {timeout_s:.0f}s)", flush=True)
     deadline = time.monotonic() + timeout_s
     expected_root = SCENARIOS[scenario]["expected_root"]
-    rt = Runtime()
-    rt.start()
-    try:
-        while time.monotonic() < deadline:
-            if not rt.state()["warming_up"]:
-                break
-            time.sleep(0.5)
-        else:
-            raise TimeoutError("Timed out waiting for warm-up")
+    with tempfile.TemporaryDirectory() as tmp:
+        rt = Runtime(db_path=Path(tmp) / "check.db")
+        rt.start()
+        try:
+            while time.monotonic() < deadline:
+                if not rt.state()["warming_up"]:
+                    break
+                time.sleep(0.5)
+            else:
+                raise TimeoutError("Timed out waiting for warm-up")
 
-        rt.break_system(scenario)
-        while time.monotonic() < deadline:
-            inc = rt.engine.incident
-            if inc is not None:
-                if inc.root != expected_root:
-                    raise AssertionError(f"Expected root {expected_root!r}, got {inc.root!r}")
-                print(f"    smoke ok: diagnosed {inc.root!r} for {scenario}", flush=True)
-                return
-            time.sleep(0.2)
-        raise TimeoutError(f"Timed out waiting for diagnosis of {scenario}")
-    finally:
-        rt.stop()
+            rt.break_system(scenario)
+            while time.monotonic() < deadline:
+                inc = rt.engine.incident
+                if inc is not None:
+                    if inc.root != expected_root:
+                        raise AssertionError(f"Expected root {expected_root!r}, got {inc.root!r}")
+                    print(f"    smoke ok: diagnosed {inc.root!r} for {scenario}", flush=True)
+                    return
+                time.sleep(0.2)
+            raise TimeoutError(f"Timed out waiting for diagnosis of {scenario}")
+        finally:
+            rt.stop()
 
 
 def main() -> int:

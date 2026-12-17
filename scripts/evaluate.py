@@ -10,6 +10,7 @@ import platform
 import random
 import statistics
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -29,42 +30,43 @@ def main():
     runs = [s for s in SCENARIOS for _ in range(args.reps)]
     random.Random(args.seed).shuffle(runs)
 
-    rt = Runtime()
-    rt.start()
-    print("warming up 20 s ...")
-    time.sleep(20)
-    rows = []
-    try:
-        for n, sc in enumerate(runs, 1):
-            while rt.engine.incident is not None or time.time() < rt.engine.cooldown_until:
-                time.sleep(0.5)
-            time.sleep(4)
-            done_before = len(rt.engine.resolved)
-            rt.break_system(sc)
-            t0 = time.time()
-            while rt.engine.incident is None and time.time() - t0 < 30:
-                time.sleep(0.1)
-            inc = rt.engine.incident
-            if inc is None:
-                rows.append({"run": n, "scenario": sc, "root": "-", "correct": False, "ttd": None, "ttr": None,
-                             "fix": "-"})
-                print(f"{n:2d} {sc:22s} NOT DIAGNOSED in 30 s")
-                continue
-            time.sleep(1.0)          # engineer reads the plan
-            plan = rt.engine.incident.plan
-            rt.executor.approve(plan["id"], approver="evaluate.py")
-            while len(rt.engine.resolved) == done_before and time.time() - t0 < 90:
-                time.sleep(0.2)
-            st = rt.state()
-            r = st["resolved"][-1] if len(rt.engine.resolved) > done_before else (st["incident"] or {})
-            row = {"run": n, "scenario": sc, "root": r.get("root"), "correct": r.get("correct", False),
-                   "ttd": r.get("time_to_diagnosis_s"), "ttr": r.get("time_to_recovery_s"),
-                   "fix": (r.get("plan") or {}).get("command", "-")}
-            rows.append(row)
-            print(f"{n:2d} {sc:22s} root={row['root']:10s} correct={row['correct']} "
-                  f"diagnosis={row['ttd']}s fix={row['fix']} recovery={row['ttr']}s")
-    finally:
-        rt.stop()
+    with tempfile.TemporaryDirectory() as tmp:
+        rt = Runtime(db_path=Path(tmp) / "evaluate.db")
+        rt.start()
+        print("warming up 20 s ...")
+        time.sleep(20)
+        rows = []
+        try:
+            for n, sc in enumerate(runs, 1):
+                while rt.engine.incident is not None or time.time() < rt.engine.cooldown_until:
+                    time.sleep(0.5)
+                time.sleep(4)
+                done_before = len(rt.engine.resolved)
+                rt.break_system(sc)
+                t0 = time.time()
+                while rt.engine.incident is None and time.time() - t0 < 30:
+                    time.sleep(0.1)
+                inc = rt.engine.incident
+                if inc is None:
+                    rows.append({"run": n, "scenario": sc, "root": "-", "correct": False, "ttd": None, "ttr": None,
+                                 "fix": "-"})
+                    print(f"{n:2d} {sc:22s} NOT DIAGNOSED in 30 s")
+                    continue
+                time.sleep(1.0)          # engineer reads the plan
+                plan = rt.engine.incident.plan
+                rt.executor.approve(plan["id"], approver="evaluate.py")
+                while len(rt.engine.resolved) == done_before and time.time() - t0 < 90:
+                    time.sleep(0.2)
+                st = rt.state()
+                r = st["resolved"][-1] if len(rt.engine.resolved) > done_before else (st["incident"] or {})
+                row = {"run": n, "scenario": sc, "root": r.get("root"), "correct": r.get("correct", False),
+                       "ttd": r.get("time_to_diagnosis_s"), "ttr": r.get("time_to_recovery_s"),
+                       "fix": (r.get("plan") or {}).get("command", "-")}
+                rows.append(row)
+                print(f"{n:2d} {sc:22s} root={row['root']:10s} correct={row['correct']} "
+                      f"diagnosis={row['ttd']}s fix={row['fix']} recovery={row['ttr']}s")
+        finally:
+            rt.stop()
 
     ttd = [r["ttd"] for r in rows if r["ttd"] is not None and r["correct"]]
     ttr = [r["ttr"] for r in rows if r["ttr"] is not None]

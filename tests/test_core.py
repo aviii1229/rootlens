@@ -9,7 +9,7 @@ from datetime import datetime
 
 import pytest
 
-from rootlens import docsgen, server
+from rootlens import config, docsgen, server
 from rootlens.analyzer import knowledge
 from rootlens.analyzer.engine import Engine
 from rootlens.analyzer.knowledge import (
@@ -22,6 +22,7 @@ from rootlens.analyzer.knowledge import (
 )
 from rootlens.analyzer.remediation import Executor, build_plan
 from rootlens.config import SERVICES, get_approvers, get_start_timeout, load_dotenv, parse_approvers
+from rootlens.storage import Storage
 from rootlens.platform import orchestrator
 from rootlens.platform.orchestrator import Orchestrator, PortInUseError, check_ports, is_port_busy
 
@@ -343,9 +344,10 @@ def test_parse_approvers_validation(tmp_path, monkeypatch):
     assert get_approvers(env_file) == [("avira", "t1"), ("judge", "t2")]
 
 
-def test_approval_auth_endpoints(docs, monkeypatch):
+def test_approval_auth_endpoints(docs, tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
+    monkeypatch.setattr(config, "ROOT", tmp_path)
     topo, ix = docs
     sim = Sim(topo)
     sim.run(20)
@@ -435,3 +437,80 @@ def test_missing_tesseract_does_not_crash_pdf_and_warns_on_image(image_docs, mon
     assert bad_topo.warnings and "Tesseract OCR binary not found" in bad_topo.warnings[0]
     bad_rb = parse_runbook_image(image_docs / "runbooks" / "RB-101.png")
     assert bad_rb.warnings and "Tesseract OCR binary not found" in bad_rb.warnings[0]
+
+
+def test_storage_persists_across_reopen_and_clears(tmp_path):
+    db = tmp_path / "rootlens.db"
+    st = Storage(db)
+    st.save_incident({"id": "i1", "root": "inventory", "status": "resolved", "timeline": []}, run_started_at=1000.0)
+    st.save_incident({"id": "i2", "root": "auth", "status": "resolved", "timeline": []}, run_started_at=2000.0)
+    st.save_audit({"ts": 1005.0, "incident": "i1", "plan": "p1", "decision": "approved", "by": "avira",
+                   "command": "rootlens-ctl restart inventory"}, run_started_at=1000.0)
+    st.save_audit({"ts": 2005.0, "incident": "i2", "plan": "p2", "decision": "rejected", "by": "judge"},
+                  run_started_at=2000.0)
+    st.close()
+
+    st2 = Storage(db)
+    incs = st2.load_incidents(10)
+    auds = st2.load_audit(10)
+    assert [i["id"] for i in incs] == ["i1", "i2"]
+    assert [i["run_started_at"] for i in incs] == [1000.0, 2000.0]
+    assert [a["by"] for a in auds] == ["avira", "judge"]
+
+    st2.clear()
+    assert st2.load_incidents(10) == []
+    assert st2.load_audit(10) == []
+    st2.close()
+
+
+def test_clear_history_endpoint_auth(docs, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    db = tmp_path / "hist.db"
+    st = Storage(db)
+    st.save_incident({"id": "old1", "root": "ledger", "status": "resolved", "evidence": [], "blast": {
+        "affected_services": [], "users_affected": 0, "failed_requests": 0}, "timeline": []}, run_started_at=1500.0)
+    st.save_audit({"ts": 1501.0, "incident": "old1", "plan": "p1", "decision": "approved", "by": "avira",
+                   "command": "rootlens-ctl restart ledger"}, run_started_at=1500.0)
+    st.flush()
+
+    topo, _ = docs
+    eng = Engine(topo)
+
+    class FakeRuntime:
+        def __init__(self):
+            self.engine = eng
+            self.storage = st
+
+        def clear_history(self):
+            self.storage.clear()
+
+        def state(self):
+            return {
+                "health": {},
+                "incident": None,
+                "resolved": self.storage.load_incidents(50),
+                "audit": self.storage.load_audit(50),
+                "approval_protected": bool(get_approvers()),
+            }
+
+    monkeypatch.setattr(server, "rt", FakeRuntime())
+    monkeypatch.setenv("RL_APPROVERS", "avira:tok-alpha,judge:tok-beta")
+
+    client = TestClient(server.app)
+    assert client.post("/api/history/clear").status_code == 401
+    assert client.post("/api/history/clear", headers={"X-Approver-Token": "wrong"}).status_code == 401
+    assert len(st.load_incidents(10)) == 1
+    assert len(st.load_audit(10)) == 1
+
+    rep_before = client.get("/api/report").text
+    assert "ledger" in rep_before and "by avira" in rep_before and "tok-alpha" not in rep_before
+
+    ok = client.post("/api/history/clear", headers={"X-Approver-Token": "tok-alpha"})
+    assert ok.status_code == 200
+    assert st.load_incidents(10) == []
+    assert st.load_audit(10) == []
+    cur = client.get("/api/state").json()
+    assert cur["resolved"] == [] and cur["audit"] == []
+    st.close()
