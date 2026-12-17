@@ -23,6 +23,9 @@ from rootlens.runtime import Runtime  # noqa: E402
 
 
 def main():
+    import os
+    os.environ["RL_AI_DISABLED"] = "1"
+    os.environ["GEMINI_API_KEY"] = ""
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--seed", type=int, default=7)

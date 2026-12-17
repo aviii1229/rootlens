@@ -17,6 +17,7 @@ from rootlens.analyzer.engine import Engine, _inc
 from rootlens.analyzer.ingest import LogIngestor
 from rootlens.analyzer.knowledge import IMAGE_EXTS, load_architecture, load_runbooks
 from rootlens.analyzer.remediation import Executor, build_plan
+from rootlens.analyzer.summary import get_summary_config, summarize_incident
 from rootlens.config import CHAOS_LOG, DB_PATH, DOCS_DIR, LOG_DIR, get_approvers
 from rootlens.platform.loadgen import LoadGenerator
 from rootlens.platform.orchestrator import Orchestrator
@@ -41,6 +42,7 @@ class Runtime:
         self._prior_resolved = self.storage.load_incidents(50)
         self._prior_audit = self.storage.load_audit(50)
         self._saved_resolved_count = 0
+        self._summary_started: set[str] = set()
         self.executor = Executor(self.orch, self.engine, on_audit=self._on_audit)
         self.ingestor = LogIngestor(LOG_DIR, self.engine.add)
         self.loadgen = LoadGenerator(rps=rps)
@@ -74,24 +76,53 @@ class Runtime:
         self._prior_resolved = self.storage.load_incidents(50)
         self._prior_audit = self.storage.load_audit(50)
         self._saved_resolved_count = 0
+        self._summary_started.clear()
         self.orch.start_all()
         self.ingestor.start()
         self.loadgen.start()
         self.started_at = self.run_started_at
         threading.Thread(target=self._loop, daemon=True, name="engine").start()
 
+    def _generate_summary(self, inc, inc_snap: dict):
+        text, model = summarize_incident(inc_snap)
+        resolved_payload = None
+        with self.engine.lock:
+            if text:
+                inc.ai_summary = text
+                inc.ai_model = model
+                inc.ai_status = "ready"
+            else:
+                inc.ai_summary = None
+                inc.ai_status = "failed"
+            if inc.status == "resolved":
+                resolved_payload = _inc(inc)
+        if resolved_payload is not None:
+            self._enrich_incident(resolved_payload, self.chaos_events())
+            self.storage.update_incident(resolved_payload, self.run_started_at)
+
     def _loop(self):
         while not self._stop.is_set():
             t = time.perf_counter()
             newly_resolved = []
+            pending_summary = None
             with self.engine.lock:
                 self.engine.tick()
                 inc = self.engine.incident
                 if inc is not None and inc.status == "open":
                     inc.plan = build_plan(inc, self.runbooks, self.orch.versions)
+                if inc is not None and inc.plan is not None and inc.id not in self._summary_started:
+                    self._summary_started.add(inc.id)
+                    cfg = get_summary_config()
+                    if cfg is not None:
+                        inc.ai_status = "loading"
+                        inc.ai_model = cfg[1]
+                        pending_summary = (inc, _inc(inc))
                 while self._saved_resolved_count < len(self.engine.resolved):
                     newly_resolved.append(_inc(self.engine.resolved[self._saved_resolved_count]))
                     self._saved_resolved_count += 1
+            if pending_summary is not None:
+                threading.Thread(target=self._generate_summary, args=pending_summary,
+                                 daemon=True, name="ai-summary").start()
             if newly_resolved:
                 chaos = self.chaos_events()
                 for item in newly_resolved:

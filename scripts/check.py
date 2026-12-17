@@ -49,6 +49,9 @@ def _smoke_run(timeout_s: float = 60.0, scenario: str = "inventory-db-pool") -> 
 
 
 def main() -> int:
+    import os
+    os.environ["RL_AI_DISABLED"] = "1"
+    os.environ["GEMINI_API_KEY"] = ""
     try:
         _run_step("compileall", [sys.executable, "-m", "compileall", "-q", "rootlens", "scripts", "tests"])
         _run_step("pytest", [sys.executable, "-m", "pytest", "-q"])

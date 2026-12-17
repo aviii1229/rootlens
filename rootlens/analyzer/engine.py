@@ -87,6 +87,9 @@ class Incident:
     fix_done_at: float | None = None
     recovered_at: float | None = None
     timeline: list = field(default_factory=list)
+    ai_summary: str | None = None
+    ai_model: str | None = None
+    ai_status: str = ""          # "" | loading | ready | failed
 
 
 class Engine:

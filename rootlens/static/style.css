@@ -47,6 +47,8 @@ ul#inc-evidence{margin:0;padding-left:18px}ul#inc-evidence li{margin:3px 0}
 .banner-warn{padding:8px 22px;background:rgba(210,153,34,.14);border-bottom:1px solid var(--warn);color:var(--warn);font-size:13px}
 .field{display:block;margin:10px 0;font-size:13px}
 .field input{display:block;width:100%;margin-top:4px;padding:7px 10px;border-radius:6px;border:1px solid var(--line);background:#0b0f14;color:var(--txt);font:inherit}
+#inc-ai p{margin:4px 0 0;padding:8px 10px;border-left:3px solid var(--acc);background:rgba(88,166,255,.08);font-size:13px}
+#inc-ai h3 small{text-transform:none;letter-spacing:0;font-weight:400}
 .btns{display:flex;gap:8px;justify-content:flex-end;margin-top:10px}
 ol#inc-timeline{margin:0;padding-left:0;list-style:none;font-size:13px}ol#inc-timeline li{padding:2px 0}ol#inc-timeline time{color:var(--mut);font-variant-numeric:tabular-nums;margin-right:8px}
 dialog{background:var(--card);color:var(--txt);border:1px solid var(--line);border-radius:10px;max-width:560px}

@@ -106,12 +106,24 @@ class Storage:
                         conn.execute("DELETE FROM incidents")
                         conn.execute("DELETE FROM audit")
                     item[1].set()
+                elif op == "update_incident":
+                    _, inc, run_started_at = item
+                    payload = json.dumps(inc, default=str)
+                    with conn:
+                        conn.execute(
+                            "UPDATE incidents SET payload = ? WHERE id = ? AND run_started_at = ?",
+                            (payload, str(inc.get("id", "")), float(run_started_at)),
+                        )
         finally:
             conn.close()
 
     def save_incident(self, inc: dict, run_started_at: float) -> None:
         if not self._closed:
             self._queue.put(("incident", dict(inc), float(run_started_at)))
+
+    def update_incident(self, inc: dict, run_started_at: float) -> None:
+        if not self._closed:
+            self._queue.put(("update_incident", dict(inc), float(run_started_at)))
 
     def save_audit(self, rec: dict, run_started_at: float) -> None:
         if not self._closed:

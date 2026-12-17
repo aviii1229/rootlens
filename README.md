@@ -39,6 +39,8 @@ Optional environment variable `RL_DOCS_SOURCE` controls diagram/runbook loading 
 
 To protect fix approvals and rejections with an `X-Approver-Token` header, copy `.env.example` to `.env` and set `RL_APPROVERS="name1:token1,name2:token2"` (names and tokens must not contain `:` or `,`). When `RL_APPROVERS` is unset, RootLens logs a startup warning and shows a banner in the dashboard.
 
+Optional AI incident summaries are disabled by default; set `GEMINI_API_KEY` in `.env` (and optionally `RL_LLM_MODEL`, defaulting to `gemini-3.5-flash-lite`) to enable them. Set `RL_AI_DISABLED=1` to force them off.
+
 ---
 
 ## What happens

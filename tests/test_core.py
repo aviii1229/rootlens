@@ -21,6 +21,7 @@ from rootlens.analyzer.knowledge import (
     parse_runbook_pdf,
 )
 from rootlens.analyzer.remediation import Executor, build_plan
+from rootlens.analyzer.summary import DEFAULT_GEMINI_MODEL, get_summary_config, summarize_incident
 from rootlens.config import SERVICES, get_approvers, get_start_timeout, load_dotenv, parse_approvers
 from rootlens.storage import Storage
 from rootlens.platform import orchestrator
@@ -514,3 +515,134 @@ def test_clear_history_endpoint_auth(docs, tmp_path, monkeypatch):
     cur = client.get("/api/state").json()
     assert cur["resolved"] == [] and cur["audit"] == []
     st.close()
+
+
+def _sample_inc():
+    return {
+        "id": "abc123",
+        "root": "inventory",
+        "evidence": ["inventory: 100% of its requests fail with pool exhausted"],
+        "blast": {"affected_services": ["gateway", "orders"], "users_affected": 42, "users_active": 50,
+                  "failed_requests": 80},
+        "plan": {"command": "rootlens-ctl restart inventory", "runbook_title": "Inventory DB pool"},
+    }
+
+
+def test_summary_disabled_when_no_key(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("RL_AI_DISABLED", raising=False)
+    assert get_summary_config() is None
+    assert summarize_incident(_sample_inc()) == (None, None)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("RL_AI_DISABLED", "1")
+    assert get_summary_config() is None
+    assert summarize_incident(_sample_inc()) == (None, None)
+
+
+def test_summary_success_and_prompt_sanitization(tmp_path, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.delenv("RL_AI_DISABLED", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-secret-key")
+    monkeypatch.delenv("RL_LLM_MODEL", raising=False)
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["header_key"] = request.headers.get("x-goog-api-key")
+        seen["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": "Inventory DB pool exhaustion is breaking checkout."}]}}]
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        text, model = summarize_incident(_sample_inc(), client=client)
+
+    assert text == "Inventory DB pool exhaustion is breaking checkout."
+    assert model == DEFAULT_GEMINI_MODEL
+    assert seen["header_key"] == "fake-secret-key"
+    assert "fake-secret-key" not in seen["url"]
+    assert "fake-secret-key" not in seen["body"]
+    assert "inventory" in seen["body"] and "rootlens-ctl restart inventory" in seen["body"]
+
+
+def test_summary_timeout_and_invalid_response(tmp_path, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.delenv("RL_AI_DISABLED", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-secret-key")
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.TimeoutException("timed out", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(timeout_handler)) as client:
+        assert summarize_incident(_sample_inc(), client=client) == (None, None)
+
+    def error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": "unavailable"})
+
+    with httpx.Client(transport=httpx.MockTransport(error_handler)) as client:
+        assert summarize_incident(_sample_inc(), client=client) == (None, None)
+
+    def bad_json_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"candidates": []})
+
+    with httpx.Client(transport=httpx.MockTransport(bad_json_handler)) as client:
+        assert summarize_incident(_sample_inc(), client=client) == (None, None)
+
+
+def test_summary_runs_once_and_persists_in_history(docs, tmp_path, monkeypatch):
+    from rootlens.analyzer.engine import _inc
+    from rootlens.runtime import Runtime
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.delenv("RL_AI_DISABLED", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+    monkeypatch.setenv("RL_LLM_MODEL", "gemini-3.5-flash-lite")
+
+    calls = []
+
+    def fake_summarize(inc_snap):
+        calls.append(inc_snap["id"])
+        return "Summary text for incident.", "gemini-3.5-flash-lite"
+
+    monkeypatch.setattr("rootlens.runtime.summarize_incident", fake_summarize)
+
+    topo, ix = docs
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+    with sim.eng.lock:
+        inc = sim.eng.incident
+        inc.plan = build_plan(inc, ix, {})
+
+    rt = object.__new__(Runtime)
+    rt.engine = sim.eng
+    rt.storage = Storage(tmp_path / "sum.db")
+    rt.run_started_at = 1234.0
+    rt.chaos_events = lambda: []
+    rt._summary_started = set()
+
+    # Simulate already-resolved incident updated by _generate_summary
+    with sim.eng.lock:
+        inc.status = "resolved"
+        inc.recovered_at = sim.t
+        snap = _inc(inc)
+    rt.storage.save_incident(snap, 1234.0)
+
+    rt._generate_summary(inc, snap)
+    rt.storage.flush()
+    loaded = rt.storage.load_incidents(10)
+    assert len(calls) == 1
+    assert inc.ai_status == "ready"
+    assert inc.ai_summary == "Summary text for incident."
+    assert inc.root == "ledger"
+    assert loaded[0]["ai_summary"] == "Summary text for incident."
+    assert loaded[0]["ai_model"] == "gemini-3.5-flash-lite"
+    rt.storage.close()
