@@ -1,0 +1,17 @@
+services:
+  rootlens:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RL_HOST: "0.0.0.0"
+      RL_NO_BROWSER: "1"
+    volumes:
+      - rootlens_runtime:/app/runtime
+    stop_grace_period: 15s
+
+volumes:
+  rootlens_runtime:

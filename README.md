@@ -41,6 +41,12 @@ To protect fix approvals and rejections with an `X-Approver-Token` header, copy 
 
 Optional AI incident summaries are disabled by default; set `GEMINI_API_KEY` in `.env` (and optionally `RL_LLM_MODEL`, defaulting to `gemini-3.5-flash-lite`) to enable them. Set `RL_AI_DISABLED=1` to force them off.
 
+**Docker (optional):**
+```
+docker compose up --build
+```
+Docker Compose builds from `python:3.12-slim` (with `tesseract-ocr`, non-root user), publishes only `127.0.0.1:8000:8000` (ports `8101–8106` stay internal), sets `RL_HOST=0.0.0.0` and `RL_NO_BROWSER=1`, mounts a named volume at `/app/runtime` so `rootlens.db` persists across `docker compose down`/`up`, and passes `.env` at run time via `env_file` (never baked into the image). Stop with `docker compose down`.
+
 ---
 
 ## What happens
