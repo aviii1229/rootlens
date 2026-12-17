@@ -5,8 +5,12 @@ let S = null, pendingPlan = null, layout = null;
 
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(t._h); t._h = setTimeout(() => (t.hidden = true), 4000); }
 
-async function post(url) {
-  const r = await fetch(url, { method: "POST" });
+function getToken() { try { return sessionStorage.getItem("rl_approver_token") || ""; } catch { return ""; } }
+function saveToken(t) { try { if (t) sessionStorage.setItem("rl_approver_token", t); else sessionStorage.removeItem("rl_approver_token"); } catch {} }
+
+async function post(url, token) {
+  const headers = token ? { "X-Approver-Token": token } : {};
+  const r = await fetch(url, { method: "POST", headers });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.detail || r.statusText);
   return j;
@@ -120,11 +124,17 @@ function drawPlan(inc) {
     <div class="btns">${fixing ? `<span class="muted">${inc.status === "fixing" ? "Fix running / waiting for recovery…" : ""}</span>` :
       `<button class="ghost" id="btn-reject">Reject</button>${p.automatable ? `<button class="primary" id="btn-approve">Review &amp; approve fix</button>` : ""}`}</div></div>`;
   if (!fixing) {
-    $("#btn-reject").onclick = async () => toast((await post(`/api/plan/${p.id}/reject`)).message);
+    $("#btn-reject").onclick = async () => {
+      try { toast((await post(`/api/plan/${p.id}/reject`, getToken())).message); }
+      catch (e) { toast(e.message); }
+    };
     const a = $("#btn-approve");
     if (a) a.onclick = () => {
       pendingPlan = p.id; $("#confirm-cmd").textContent = p.command;
-      $("#confirm-impact").textContent = p.changes + " " + p.impact; $("#confirm").showModal();
+      $("#confirm-impact").textContent = p.changes + " " + p.impact;
+      $("#confirm-token").value = getToken();
+      $("#confirm-token-note").textContent = S.approval_protected === false ? "(optional — approval not protected)" : "(required)";
+      $("#confirm").showModal();
     };
   }
 }
@@ -158,6 +168,7 @@ function render() {
   else if (inc.status === "fixing") { st.className = "pill warn"; st.textContent = "Fix in progress"; }
   else { st.className = "pill bad"; st.textContent = "Incident: " + inc.root; }
   $("#meta").textContent = `${S.streams.length} log streams · ${S.lines_ingested.toLocaleString()} lines ingested · up ${Math.round(S.uptime)} s`;
+  $("#auth-warn").hidden = S.approval_protected !== false;
   drawTopo(); drawTable(); drawIncident(); drawHistory();
   const key = JSON.stringify([!!inc, S.warming_up]);
   if (drawScenarios._k !== key) { drawScenarios(); drawScenarios._k = key; }
@@ -168,8 +179,10 @@ function onState(s) { S = s; render(); }
 
 $("#confirm-no").onclick = () => $("#confirm").close();
 $("#confirm-yes").onclick = async () => {
+  const tok = $("#confirm-token").value.trim();
+  saveToken(tok);
   $("#confirm").close();
-  try { toast((await post(`/api/plan/${pendingPlan}/approve`)).message); } catch (e) { toast(e.message); }
+  try { toast((await post(`/api/plan/${pendingPlan}/approve`, tok)).message); } catch (e) { toast(e.message); }
 };
 
 const es = new EventSource("/api/stream");

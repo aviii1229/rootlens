@@ -9,9 +9,11 @@ from datetime import datetime
 
 import pytest
 
-from rootlens import docsgen
+from rootlens import docsgen, server
+from rootlens.analyzer import knowledge
 from rootlens.analyzer.engine import Engine
 from rootlens.analyzer.knowledge import (
+    load_architecture,
     load_runbooks,
     parse_architecture_image,
     parse_architecture_pdf,
@@ -19,7 +21,7 @@ from rootlens.analyzer.knowledge import (
     parse_runbook_pdf,
 )
 from rootlens.analyzer.remediation import Executor, build_plan
-from rootlens.config import SERVICES, get_start_timeout
+from rootlens.config import SERVICES, get_approvers, get_start_timeout, load_dotenv, parse_approvers
 from rootlens.platform import orchestrator
 from rootlens.platform.orchestrator import Orchestrator, PortInUseError, check_ports, is_port_busy
 
@@ -325,3 +327,111 @@ def test_image_diagram_warns_on_missing_edge(image_docs, tmp_path):
     assert len(topo.edges) < 6
     assert topo.warnings
     assert any("Isolated" in w or "Fewer" in w for w in topo.warnings)
+
+
+def test_parse_approvers_validation(tmp_path, monkeypatch):
+    assert parse_approvers(' "alice" : "tok1" , \'bob\':\'tok2\' ') == [("alice", "tok1"), ("bob", "tok2")]
+    assert parse_approvers("") == []
+    for bad in ("alice:tok:extra", "alice,bob:tok", "alice:tok,", ":tok", "alice:"):
+        with pytest.raises(ValueError):
+            parse_approvers(bad)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text('# comment\nRL_APPROVERS="avira:t1,judge:t2"\n', encoding="utf-8")
+    monkeypatch.delenv("RL_APPROVERS", raising=False)
+    load_dotenv(env_file)
+    assert get_approvers(env_file) == [("avira", "t1"), ("judge", "t2")]
+
+
+def test_approval_auth_endpoints(docs, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    topo, ix = docs
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+
+    class FakeOrch:
+        def __init__(self):
+            self.calls = []
+        def restart(self, s): self.calls.append(("restart", s))
+        def rollback(self, s, v): self.calls.append(("rollback", s, v))
+
+    orch = FakeOrch()
+    with sim.eng.lock:
+        inc = sim.eng.incident
+        inc.plan = build_plan(inc, ix, {})
+    plan_id = inc.plan["id"]
+    ex = Executor(orch, sim.eng)
+
+    class FakeRuntime:
+        def __init__(self):
+            self.engine = sim.eng
+            self.executor = ex
+
+        def state(self):
+            with self.engine.lock:
+                snap = self.engine.snapshot()
+                audit = list(self.executor.audit[-20:])
+            return {**snap, "audit": audit, "approval_protected": bool(get_approvers())}
+
+    monkeypatch.setattr(server, "rt", FakeRuntime())
+    monkeypatch.setenv("RL_APPROVERS", "avira:tok-alpha,judge:tok-beta")
+
+    client = TestClient(server.app)
+    assert client.post(f"/api/plan/{plan_id}/approve").status_code == 401
+    assert client.post(f"/api/plan/{plan_id}/approve", headers={"X-Approver-Token": "wrong"}).status_code == 401
+    assert client.post(f"/api/plan/{plan_id}/reject").status_code == 401
+    assert client.post(f"/api/plan/{plan_id}/reject", headers={"X-Approver-Token": "wrong"}).status_code == 401
+    assert orch.calls == []
+
+    # Stale plan id still refused with 409 when token is valid
+    stale = client.post("/api/plan/stale-id/approve", headers={"X-Approver-Token": "tok-alpha"})
+    assert stale.status_code == 409
+
+    ok = client.post(f"/api/plan/{plan_id}/approve", headers={"X-Approver-Token": "tok-alpha"})
+    assert ok.status_code == 200
+    time.sleep(0.15)
+    assert orch.calls == [("restart", "ledger")]
+    assert ex.audit[-1]["by"] == "avira"
+
+    rep = client.get("/api/report").text
+    assert "by avira" in rep
+    assert "tok-alpha" not in rep and "tok-beta" not in rep
+    assert "tok-alpha" not in json.dumps(client.get("/api/state").json())
+
+    # Unprotected fallback when RL_APPROVERS is unset
+    monkeypatch.delenv("RL_APPROVERS", raising=False)
+    st = client.get("/api/state").json()
+    assert st["approval_protected"] is False
+    rej = client.post(f"/api/plan/{plan_id}/reject")
+    assert rej.status_code == 200
+    assert ex.audit[-1]["by"] == "on-call engineer"
+
+
+def test_missing_tesseract_does_not_crash_pdf_and_warns_on_image(image_docs, monkeypatch):
+    import pytesseract
+
+    def _fail(*_a, **_kw):
+        raise pytesseract.TesseractNotFoundError()
+
+    monkeypatch.setattr(pytesseract, "image_to_data", _fail)
+    monkeypatch.setenv("RL_DOCS_SOURCE", "auto")
+
+    # Default PDF mode must still parse and diagnose cleanly without Tesseract
+    topo = load_architecture(image_docs)
+    ix = load_runbooks(image_docs / "runbooks")
+    assert len(topo.edges) == 6
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+    assert sim.eng.incident is not None and sim.eng.incident.root == "ledger"
+    assert build_plan(sim.eng.incident, ix, {})["command"].endswith("restart ledger")
+
+    # Image OCR fails gracefully with a warning instead of crashing
+    bad_topo = parse_architecture_image(image_docs / "architecture.png")
+    assert bad_topo.warnings and "Tesseract OCR binary not found" in bad_topo.warnings[0]
+    bad_rb = parse_runbook_image(image_docs / "runbooks" / "RB-101.png")
+    assert bad_rb.warnings and "Tesseract OCR binary not found" in bad_rb.warnings[0]

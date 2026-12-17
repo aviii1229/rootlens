@@ -12,6 +12,7 @@
   <div id="status" class="pill">connecting…</div>
   <div class="meta" id="meta"></div>
 </header>
+<div id="auth-warn" class="banner-warn" hidden>⚠ Approval not protected: set <code>RL_APPROVERS</code> in <code>.env</code> to require an approver token.</div>
 
 <main>
   <section class="col left">
@@ -71,6 +72,9 @@
   <h2>Run this fix?</h2>
   <pre id="confirm-cmd"></pre>
   <p id="confirm-impact"></p>
+  <label class="field">Approver token <small id="confirm-token-note" class="muted"></small>
+    <input id="confirm-token" type="password" autocomplete="off" placeholder="Enter approver token">
+  </label>
   <div class="btns"><button id="confirm-no" class="ghost">Cancel</button><button id="confirm-yes" class="danger">Yes, run it</button></div>
 </dialog>
 <div id="toast" hidden></div>

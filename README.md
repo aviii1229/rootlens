@@ -37,6 +37,8 @@ Optional environment variable `RL_START_TIMEOUT` sets the per-service startup he
 
 Optional environment variable `RL_DOCS_SOURCE` controls diagram/runbook loading (`auto`, `pdf`, or `image`). Run `python -m rootlens.docsgen --images` to render `docs/architecture.png` and `docs/runbooks/RB-101.png` for the OCR path (requires Tesseract OCR installed and on `PATH`).
 
+To protect fix approvals and rejections with an `X-Approver-Token` header, copy `.env.example` to `.env` and set `RL_APPROVERS="name1:token1,name2:token2"` (names and tokens must not contain `:` or `,`). When `RL_APPROVERS` is unset, RootLens logs a startup warning and shows a banner in the dashboard.
+
 ---
 
 ## What happens

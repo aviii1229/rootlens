@@ -1,16 +1,17 @@
 """Dashboard + API. Start everything with:  python -m rootlens"""
 import asyncio
 import json
+import sys
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from rootlens.config import DOCS_DIR
+from rootlens.config import DOCS_DIR, get_approvers, verify_approver_token
 from rootlens.runtime import Runtime
 
 STATIC = Path(__file__).parent / "static"
@@ -20,6 +21,8 @@ rt: Runtime | None = None
 @asynccontextmanager
 async def lifespan(app):
     global rt
+    if not get_approvers():
+        print("WARNING: RL_APPROVERS is not set - approval not protected!", file=sys.stderr, flush=True)
     rt = Runtime()
     rt.start()
     try:
@@ -56,17 +59,29 @@ async def stream(request: Request):
     return StreamingResponse(gen(), media_type="text/event-stream")
 
 
+def _require_approver(x_approver_token: str | None) -> str:
+    approvers = get_approvers()
+    if not approvers:
+        return "on-call engineer"
+    name = verify_approver_token(x_approver_token, approvers)
+    if not name:
+        raise HTTPException(401, "Unauthorized: missing or invalid X-Approver-Token.")
+    return name
+
+
 @app.post("/api/plan/{plan_id}/approve")
-def approve(plan_id: str):
-    ok, msg = rt.executor.approve(plan_id)
+def approve(plan_id: str, x_approver_token: str | None = Header(default=None, alias="X-Approver-Token")):
+    approver = _require_approver(x_approver_token)
+    ok, msg = rt.executor.approve(plan_id, approver=approver)
     if not ok:
         raise HTTPException(409, msg)
     return {"ok": True, "message": msg}
 
 
 @app.post("/api/plan/{plan_id}/reject")
-def reject(plan_id: str):
-    ok, msg = rt.executor.reject(plan_id)
+def reject(plan_id: str, x_approver_token: str | None = Header(default=None, alias="X-Approver-Token")):
+    approver = _require_approver(x_approver_token)
+    ok, msg = rt.executor.reject(plan_id, approver=approver)
     return {"ok": ok, "message": msg}
 
 

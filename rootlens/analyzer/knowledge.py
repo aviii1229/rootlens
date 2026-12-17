@@ -18,6 +18,10 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 LOW_OCR_CONFIDENCE = 70.0
 
 
+class _TesseractMissing(RuntimeError):
+    pass
+
+
 def _configure_tesseract(pytesseract):
     if shutil.which("tesseract"):
         return
@@ -30,7 +34,11 @@ def _ocr_image(rgb_img, config: str = "") -> tuple[str, float]:
     import pytesseract
 
     _configure_tesseract(pytesseract)
-    data = pytesseract.image_to_data(rgb_img, config=config, output_type=pytesseract.Output.DICT)
+    try:
+        data = pytesseract.image_to_data(rgb_img, config=config, output_type=pytesseract.Output.DICT)
+        text = pytesseract.image_to_string(rgb_img, config=config)
+    except (pytesseract.TesseractNotFoundError, OSError) as exc:
+        raise _TesseractMissing("Tesseract OCR binary not found; install Tesseract and add it to PATH.") from exc
     confs = []
     for c, t in zip(data.get("conf", []), data.get("text", [])):
         if str(t).strip():
@@ -41,7 +49,6 @@ def _ocr_image(rgb_img, config: str = "") -> tuple[str, float]:
             if val >= 0:
                 confs.append(val)
     mean_conf = round(sum(confs) / len(confs), 1) if confs else 0.0
-    text = pytesseract.image_to_string(rgb_img, config=config)
     return text, mean_conf
 
 
@@ -159,20 +166,23 @@ def parse_architecture_image(path: Path) -> Topology:
 
     nodes = {}
     low_conf = []
-    for x0, y0, x1, y1 in deduped:
-        pad = min(4, (x1 - x0) // 6, (y1 - y0) // 6)
-        roi = bgr[y0 + pad:y1 - pad, x0 + pad:x1 - pad]
-        if roi.size == 0:
-            continue
-        rgb = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
-        if rgb.shape[0] < 60:
-            rgb = cv2.resize(rgb, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        text, conf = _ocr_image(rgb, config="--psm 7")
-        name = " ".join(text.split()).strip().lower()
-        if name:
-            nodes[name] = (x0, y0, x1, y1)
-            if conf < LOW_OCR_CONFIDENCE:
-                low_conf.append(f"{name} ({conf:.0f}%)")
+    try:
+        for x0, y0, x1, y1 in deduped:
+            pad = min(4, (x1 - x0) // 6, (y1 - y0) // 6)
+            roi = bgr[y0 + pad:y1 - pad, x0 + pad:x1 - pad]
+            if roi.size == 0:
+                continue
+            rgb = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
+            if rgb.shape[0] < 60:
+                rgb = cv2.resize(rgb, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+            text, conf = _ocr_image(rgb, config="--psm 7")
+            name = " ".join(text.split()).strip().lower()
+            if name:
+                nodes[name] = (x0, y0, x1, y1)
+                if conf < LOW_OCR_CONFIDENCE:
+                    low_conf.append(f"{name} ({conf:.0f}%)")
+    except _TesseractMissing as exc:
+        return Topology(services=[], edges=[], source=str(path), method="image OCR", warnings=[str(exc)])
 
     arrows = bw.copy()
     for x0, y0, x1, y1 in deduped:
@@ -326,7 +336,14 @@ def parse_runbook_image(path: Path) -> Runbook:
     if bgr is None:
         raise ValueError(f"Could not read runbook image: {path}")
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    text, conf = _ocr_image(rgb)
+    try:
+        text, conf = _ocr_image(rgb)
+    except _TesseractMissing as exc:
+        return Runbook(
+            id=Path(path).stem, title="", service="", symptoms="", diagnosis="",
+            remediation="", action="", path=str(path), text="",
+            source_type="image", ocr_conf=0.0, warnings=[f"{Path(path).name}: {exc}"],
+        )
     return _parse_runbook_text(text, path, source_type="image", ocr_conf=conf)
 
 

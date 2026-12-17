@@ -17,7 +17,7 @@ from rootlens.analyzer.engine import Engine
 from rootlens.analyzer.ingest import LogIngestor
 from rootlens.analyzer.knowledge import IMAGE_EXTS, load_architecture, load_runbooks
 from rootlens.analyzer.remediation import Executor, build_plan
-from rootlens.config import CHAOS_LOG, DOCS_DIR, LOG_DIR
+from rootlens.config import CHAOS_LOG, DOCS_DIR, LOG_DIR, get_approvers
 from rootlens.platform.loadgen import LoadGenerator
 from rootlens.platform.orchestrator import Orchestrator
 from rootlens.platform.scenarios import SCENARIOS, inject
@@ -120,5 +120,6 @@ class Runtime:
             "scenarios": {k: {"title": v["title"], "description": v["description"]}
                           for k, v in SCENARIOS.items()},
             "audit": audit,
+            "approval_protected": bool(get_approvers()),
         })
         return snap
