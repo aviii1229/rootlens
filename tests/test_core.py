@@ -11,7 +11,13 @@ import pytest
 
 from rootlens import docsgen
 from rootlens.analyzer.engine import Engine
-from rootlens.analyzer.knowledge import load_runbooks, parse_architecture_pdf
+from rootlens.analyzer.knowledge import (
+    load_runbooks,
+    parse_architecture_image,
+    parse_architecture_pdf,
+    parse_runbook_image,
+    parse_runbook_pdf,
+)
 from rootlens.analyzer.remediation import Executor, build_plan
 from rootlens.config import SERVICES, get_start_timeout
 from rootlens.platform import orchestrator
@@ -270,3 +276,52 @@ def test_deploy_evidence_wording(docs):
     sim2.run(6)
     assert "before the first error" in sim2.eng.incident.evidence[0]
     assert "errors began immediately after" not in sim2.eng.incident.evidence[0]
+
+
+@pytest.fixture(scope="session")
+def image_docs(tmp_path_factory):
+    d = tmp_path_factory.mktemp("img_docs")
+    docsgen.make_architecture(d / "architecture.pdf")
+    docsgen.make_runbooks(d / "runbooks")
+    docsgen.make_images(d, runbook_id="RB-101")
+    return d
+
+
+def test_png_diagram_matches_pdf_edges(image_docs):
+    pdf_topo = parse_architecture_pdf(image_docs / "architecture.pdf")
+    img_topo = parse_architecture_image(image_docs / "architecture.png")
+    assert img_topo.services == pdf_topo.services
+    assert img_topo.edges == pdf_topo.edges
+    assert len(img_topo.edges) == 6
+    assert img_topo.method == "image OCR"
+    assert img_topo.warnings == []
+
+
+def test_png_runbook_matches_pdf_action(image_docs):
+    rb_pdf = parse_runbook_pdf(image_docs / "runbooks" / "RB-101.pdf")
+    rb_img = parse_runbook_image(image_docs / "runbooks" / "RB-101.png")
+    assert rb_img.id == rb_pdf.id
+    assert rb_img.service == rb_pdf.service
+    assert rb_img.action == rb_pdf.action == "rollback payments"
+    assert rb_pdf.source_type == "pdf"
+    assert rb_img.source_type == "image"
+    assert rb_img.warnings == []
+
+    ix = load_runbooks(image_docs / "runbooks", prefer="image")
+    rb101 = next(r for r in ix.runbooks if r.id == "RB-101")
+    assert rb101.source_type == "image"
+    assert rb101.action == "rollback payments"
+
+
+def test_image_diagram_warns_on_missing_edge(image_docs, tmp_path):
+    import cv2
+
+    img = cv2.imread(str(image_docs / "architecture.png"))
+    # Erase the payments -> ledger arrow in the bottom-center region
+    cv2.rectangle(img, (1100, 1060), (1230, 1235), (255, 255, 255), -1)
+    broken = tmp_path / "broken_arch.png"
+    cv2.imwrite(str(broken), img)
+    topo = parse_architecture_image(broken)
+    assert len(topo.edges) < 6
+    assert topo.warnings
+    assert any("Isolated" in w or "Fewer" in w for w in topo.warnings)

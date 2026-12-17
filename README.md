@@ -35,6 +35,8 @@ Ports used: 8000 for the dashboard, and 8101–8106 for the services.
 
 Optional environment variable `RL_START_TIMEOUT` sets the per-service startup health-check timeout in seconds (defaults to `45` on Windows when unset, and `20` on macOS/Linux).
 
+Optional environment variable `RL_DOCS_SOURCE` controls diagram/runbook loading (`auto`, `pdf`, or `image`). Run `python -m rootlens.docsgen --images` to render `docs/architecture.png` and `docs/runbooks/RB-101.png` for the OCR path (requires Tesseract OCR installed and on `PATH`).
+
 ---
 
 ## What happens

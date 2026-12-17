@@ -51,7 +51,8 @@ function drawTopo() {
       <text x="${p.x}" y="${p.y + 13}" text-anchor="middle" fill="#8b98a8" font-size="10">${esc(sub)}</text></g>`;
   }
   $("#topo").innerHTML = svg;
-  $("#topo-src").textContent = "parsed from " + topo.source.split(/[\\/]/).slice(-2).join("/");
+  const topoFile = topo.file || topo.source.split(/[\\/]/).slice(-1)[0];
+  $("#topo-src").textContent = `parsed from ${topoFile}${topo.method ? ` (${topo.method})` : ""}`;
 }
 
 function drawTable() {
@@ -105,7 +106,10 @@ function drawIncident() {
 function drawPlan(inc) {
   const p = inc.plan;
   if (!p) { $("#inc-plan").innerHTML = `<p class="muted">Matching runbooks…</p>`; return; }
-  const rb = (inc.runbooks || []).map((r) => `<a class="link" href="/docs-files/runbooks/${esc(r.id)}.pdf" target="_blank">${esc(r.id)}</a> ${r.score}`).join(" · ");
+  const rb = (inc.runbooks || []).map((r) => {
+    const f = r.file || (r.path ? r.path.split(/[\\/]/).pop() : `${r.id}.pdf`);
+    return `<a class="link" href="/docs-files/runbooks/${esc(f)}" target="_blank">${esc(r.id)}</a> ${r.score}`;
+  }).join(" · ");
   const fixing = inc.status !== "open";
   $("#inc-plan").innerHTML = `<div class="plan">
     <div><b>${esc(p.runbook || "No runbook")}</b> ${esc(p.runbook_title || "")} <span class="muted">· matches: ${rb}</span></div>
@@ -132,9 +136,19 @@ function drawHistory() {
 }
 
 function drawKB() {
-  $("#kb").innerHTML = `<p><a class="link" href="/docs-files/architecture.pdf" target="_blank">architecture.pdf</a> → ${S.topology.edges.length} dependencies:
-    ${S.topology.edges.map((e) => `<code>${esc(e[0])}→${esc(e[1])}</code>`).join(" ")}</p>
-    <p>${S.runbooks.length} runbooks: ${S.runbooks.map((r) => `<a class="link" href="/docs-files/runbooks/${esc(r.id)}.pdf" target="_blank">${esc(r.id)}</a> <span class="muted">${esc(r.title)}</span>`).join("<br>")}</p>`;
+  const topo = S.topology;
+  const archFile = topo.file || topo.source.split(/[\\/]/).pop() || "architecture.pdf";
+  const method = topo.method || "PDF vector";
+  const warns = S.knowledge_warnings || topo.warnings || [];
+  $("#kb").innerHTML = `${warns.map((w) => `<div class="warnbox">⚠ ${esc(w)}</div>`).join("")}
+    <p><a class="link" href="/docs-files/${esc(archFile)}" target="_blank">${esc(archFile)}</a>
+    <span class="muted">(${esc(method)})</span> → ${topo.edges.length} dependencies:
+    ${topo.edges.map((e) => `<code>${esc(e[0])}→${esc(e[1])}</code>`).join(" ")}</p>
+    <p>${S.runbooks.length} runbooks: ${S.runbooks.map((r) => {
+      const f = r.file || `${r.id}.pdf`;
+      const st = r.source_type || "pdf";
+      return `<a class="link" href="/docs-files/runbooks/${esc(f)}" target="_blank">${esc(r.id)}</a> <span class="muted">[${esc(st)}] ${esc(r.title)}</span>`;
+    }).join("<br>")}</p>`;
 }
 
 function render() {

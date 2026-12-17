@@ -7,8 +7,10 @@ These stand in for the diagrams and runbooks a real team keeps. The analyzer
 reads them back from the PDFs; it never imports this module or the config.
 Run:  python -m rootlens.docsgen
 """
+import argparse
 from pathlib import Path
 
+import pdfplumber
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.pdfgen import canvas
@@ -127,11 +129,37 @@ def make_runbooks(folder: Path):
         doc.build(body)
 
 
-def main():
+def make_images(docs_dir: Path = DOCS_DIR, runbook_id: str = "RB-101", resolution: int = 200):
+    """Render architecture.pdf and one runbook PDF to PNG for the OCR path."""
+    docs_dir = Path(docs_dir)
+    arch_pdf = docs_dir / "architecture.pdf"
+    rb_pdf = docs_dir / "runbooks" / f"{runbook_id}.pdf"
+    if not arch_pdf.exists() or not rb_pdf.exists():
+        make_architecture(arch_pdf)
+        make_runbooks(docs_dir / "runbooks")
+
+    out_files = []
+    for src in (arch_pdf, rb_pdf):
+        dst = src.with_suffix(".png")
+        with pdfplumber.open(str(src)) as pdf:
+            pdf.pages[0].to_image(resolution=resolution).original.save(dst)
+        out_files.append(dst)
+    return out_files
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Generate RootLens demo PDFs and optional PNG images.")
+    ap.add_argument("--images", action="store_true", help="Also render architecture.png and RB-101.png from PDFs")
+    ap.add_argument("--runbook", default="RB-101", help="Runbook ID to render as PNG when --images is set")
+    args = ap.parse_args(argv)
+
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     make_architecture(DOCS_DIR / "architecture.pdf")
     make_runbooks(DOCS_DIR / "runbooks")
-    print(f"wrote {DOCS_DIR/'architecture.pdf'} and {len(RUNBOOKS)} runbooks")
+    print(f"wrote {DOCS_DIR / 'architecture.pdf'} and {len(RUNBOOKS)} runbooks")
+    if args.images:
+        imgs = make_images(DOCS_DIR, runbook_id=args.runbook)
+        print("wrote images:", ", ".join(str(p) for p in imgs))
 
 
 if __name__ == "__main__":

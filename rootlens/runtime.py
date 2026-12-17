@@ -11,9 +11,11 @@ import threading
 import time
 import weakref
 
+from pathlib import Path
+
 from rootlens.analyzer.engine import Engine
 from rootlens.analyzer.ingest import LogIngestor
-from rootlens.analyzer.knowledge import load_runbooks, parse_architecture_pdf
+from rootlens.analyzer.knowledge import IMAGE_EXTS, load_architecture, load_runbooks
 from rootlens.analyzer.remediation import Executor, build_plan
 from rootlens.config import CHAOS_LOG, DOCS_DIR, LOG_DIR
 from rootlens.platform.loadgen import LoadGenerator
@@ -23,10 +25,13 @@ from rootlens.platform.scenarios import SCENARIOS, inject
 
 class Runtime:
     def __init__(self, rps: float = 15.0):
-        if not (DOCS_DIR / "architecture.pdf").exists():
+        has_arch = (DOCS_DIR / "architecture.pdf").exists() or any(
+            (DOCS_DIR / f"architecture{ext}").exists() for ext in IMAGE_EXTS
+        )
+        if not has_arch:
             from rootlens import docsgen
-            docsgen.main()
-        self.topology = parse_architecture_pdf(DOCS_DIR / "architecture.pdf")
+            docsgen.main([])
+        self.topology = load_architecture(DOCS_DIR)
         self.runbooks = load_runbooks(DOCS_DIR / "runbooks")
         self.engine = Engine(self.topology)
         self.orch = Orchestrator(LOG_DIR)
@@ -101,9 +106,15 @@ class Runtime:
             "uptime": round(time.time() - self.started_at, 1) if self.started_at else 0,
             "warming_up": bool(self.started_at and time.time() - self.started_at < 15),
             "topology": {"services": self.topology.services, "edges": self.topology.edges,
-                         "source": self.topology.source},
-            "runbooks": [{"id": r.id, "title": r.title, "service": r.service, "action": r.action}
+                         "source": self.topology.source, "file": Path(self.topology.source).name,
+                         "method": self.topology.method, "warnings": list(self.topology.warnings)},
+            "runbooks": [{"id": r.id, "title": r.title, "service": r.service, "action": r.action,
+                          "source_type": r.source_type, "file": Path(r.path).name,
+                          "warnings": list(r.warnings)}
                          for r in self.runbooks.runbooks],
+            "knowledge_warnings": list(self.topology.warnings) + [
+                w for r in self.runbooks.runbooks for w in r.warnings
+            ],
             "services": self.orch.status(),
             "streams": self.ingestor.streams, "lines_ingested": self.ingestor.lines,
             "scenarios": {k: {"title": v["title"], "description": v["description"]}
