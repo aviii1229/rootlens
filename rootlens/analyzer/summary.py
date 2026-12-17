@@ -6,7 +6,20 @@ import httpx
 from rootlens.config import load_dotenv
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_LLM_TIMEOUT = 12.0
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+
+def get_llm_timeout() -> float:
+    raw = os.environ.get("RL_LLM_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_LLM_TIMEOUT
 
 
 def get_summary_config() -> tuple[str, str] | None:
@@ -43,27 +56,42 @@ def build_prompt(inc: dict) -> str:
 
 
 def summarize_incident(inc: dict, client: httpx.Client | None = None) -> tuple[str | None, str | None]:
-    """Call Gemini generateContent with a 5 s timeout; return (text, model) or (None, None) on any failure."""
+    """Call Gemini generateContent with RL_LLM_TIMEOUT (default 12 s) and one retry; return (text, model) or (None, None)."""
     cfg = get_summary_config()
     if cfg is None:
         return None, None
     key, model = cfg
+    timeout_s = get_llm_timeout()
     prompt = build_prompt(inc)
     url = GEMINI_URL.format(model=model)
     body = {"contents": [{"parts": [{"text": prompt}]}]}
     headers = {"x-goog-api-key": key}
-    try:
-        if client is None:
-            with httpx.Client(timeout=5.0) as c:
-                resp = c.post(url, json=body, headers=headers)
-        else:
-            resp = client.post(url, json=body, headers=headers, timeout=5.0)
-        resp.raise_for_status()
-        data = resp.json()
-        parts = data["candidates"][0]["content"]["parts"]
-        text = " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
-        if not text:
+
+    def _post(c: httpx.Client) -> httpx.Response:
+        return c.post(url, json=body, headers=headers, timeout=timeout_s)
+
+    for attempt in range(2):
+        try:
+            if client is None:
+                with httpx.Client(timeout=timeout_s) as c:
+                    resp = _post(c)
+            else:
+                resp = _post(client)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                if attempt == 0:
+                    continue
+                return None, None
+            resp.raise_for_status()
+            data = resp.json()
+            parts = data["candidates"][0]["content"]["parts"]
+            text = " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
+            if not text:
+                return None, None
+            return text, model
+        except httpx.TimeoutException:
+            if attempt == 0:
+                continue
             return None, None
-        return text, model
-    except Exception:
-        return None, None
+        except Exception:
+            return None, None
+    return None, None

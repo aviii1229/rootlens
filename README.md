@@ -28,24 +28,30 @@ python -m venv .venv
 pip install -r requirements.txt
 python -m rootlens
 ```
+`requirements.txt` keeps flexible minimum versions, while `requirements-lock.txt` is the exact pinned dependency set tested on **Python 3.12.10** (Windows 11) and **`python:3.12-slim`** (Docker).
 
 Then open <http://127.0.0.1:8000>. Wait about 15 seconds while RootLens learns what normal looks like; the status pill turns green. Then click one of the **Demo controls** to break something.
 
 Ports used: 8000 for the dashboard, and 8101–8106 for the services.
 
-Optional environment variable `RL_START_TIMEOUT` sets the per-service startup health-check timeout in seconds (defaults to `45` on Windows when unset, and `20` on macOS/Linux).
+**Configuration (`.env` / environment variables):**
+Copy `.env.example` to `.env` (never commit `.env`):
+- `RL_APPROVERS="name1:token1,name2:token2"`: protects `approve`, `reject`, and `Clear history` with `X-Approver-Token` (constant-time `hmac.compare_digest`; records approver name in the audit log and `/api/report`). When unset, approvals stay unprotected with a dashboard & console warning.
+- `GEMINI_API_KEY`: enables the optional plain-English AI summary under Evidence (disabled when unset).
+- `RL_LLM_MODEL`: Gemini model name (defaults to `gemini-3.5-flash-lite`).
+- `RL_LLM_TIMEOUT`: Gemini HTTP timeout in seconds (defaults to `12`, with one retry on timeout or `5xx`/`429`).
+- `RL_AI_DISABLED`: set to `1` to force the AI summary off.
+- `RL_START_TIMEOUT`: per-service startup health-check timeout in seconds (defaults to `45` on Windows when unset, and `20` on macOS/Linux).
+- `RL_DOCS_SOURCE`: diagram/runbook mode (`auto`, `pdf`, or `image`). Run `python -m rootlens.docsgen --images` to render `docs/architecture.png` and `docs/runbooks/RB-101.png` (requires Tesseract OCR on `PATH`).
+- `RL_HOST` / `RL_NO_BROWSER`: bind address (default `127.0.0.1`; `0.0.0.0` in Compose) and `1` to skip auto-opening the browser.
 
-Optional environment variable `RL_DOCS_SOURCE` controls diagram/runbook loading (`auto`, `pdf`, or `image`). Run `python -m rootlens.docsgen --images` to render `docs/architecture.png` and `docs/runbooks/RB-101.png` for the OCR path (requires Tesseract OCR installed and on `PATH`).
-
-To protect fix approvals and rejections with an `X-Approver-Token` header, copy `.env.example` to `.env` and set `RL_APPROVERS="name1:token1,name2:token2"` (names and tokens must not contain `:` or `,`). When `RL_APPROVERS` is unset, RootLens logs a startup warning and shows a banner in the dashboard.
-
-Optional AI incident summaries are disabled by default; set `GEMINI_API_KEY` in `.env` (and optionally `RL_LLM_MODEL`, defaulting to `gemini-3.5-flash-lite`) to enable them. Set `RL_AI_DISABLED=1` to force them off.
+Resolved incidents and approval audit records persist across restarts in `runtime/rootlens.db` (tagged with the run start timestamp) and can be wiped via **Clear history** (`POST /api/history/clear`).
 
 **Docker (optional):**
 ```
 docker compose up --build
 ```
-Docker Compose builds from `python:3.12-slim` (with `tesseract-ocr`, non-root user), publishes only `127.0.0.1:8000:8000` (ports `8101–8106` stay internal), sets `RL_HOST=0.0.0.0` and `RL_NO_BROWSER=1`, mounts a named volume at `/app/runtime` so `rootlens.db` persists across `docker compose down`/`up`, and passes `.env` at run time via `env_file` (never baked into the image). Stop with `docker compose down`.
+Docker Compose builds from `python:3.12-slim` using `requirements-lock.txt` (with `tesseract-ocr`, non-root user), publishes only `127.0.0.1:8000:8000` (ports `8101–8106` stay internal), sets `RL_HOST=0.0.0.0` and `RL_NO_BROWSER=1`, mounts a named volume at `/app/runtime` so `rootlens.db` persists across `docker compose down`/`up`, and passes `.env` at run time via `env_file` (never baked into the image). Stop with `docker compose down`.
 
 ---
 
@@ -111,19 +117,22 @@ Runbooks RB-105 (an outage at the external payment provider) and RB-106 (a gener
 
 ## Measured results
 
-Run `python scripts/evaluate.py --reps 3`. It breaks the system 12 times in random order, approves each suggested fix and waits for recovery, then writes `results/evaluation.md`.
+Run `python scripts/evaluate.py --reps 3` (runs against a temporary SQLite DB with AI disabled). It breaks the system 12 times in random order, approves each suggested fix and waits for recovery, then writes `results/evaluation.md`.
 
-The results from my test machine (Linux, Python 3.13, about 15 requests/s) are in `results/evaluation.md`. **Re-run it on your own laptop**, and quote your own numbers and hardware in the demo.
+Measured on this machine (**13th Gen Intel Core i7-13650HX**, **15.7 GB RAM**, **Microsoft Windows 11 Home Single Language 10.0.26300**, **Python 3.12.10**, ~15 requests/s, seed 7):
+- **Correct root cause:** `12/12` (3 reps × 4 scenarios)
+- **Failure → diagnosis:** median `2.50 s`, max `2.98 s`
+- **Fix approved → recovered:** median `7.21 s`, max `7.98 s`
 
-Unit tests, which start no services and take about 1 s:
+Unit tests, which start no services and run with `python -m pytest -q`:
 ```
 python -m pytest -q
 ```
-They check that:
-- the diagram PDF parses to the exact topology;
-- the runbooks parse correctly;
-- the root cause is correct and is not the loudest service, for 3 fault types, with the right fix plan;
-- a stale or unknown plan id is refused, Reject runs nothing, and only an approved plan executes.
+The 24 tests verify:
+- vector PDF and PNG image diagram parsing (`6` edges) plus missing-edge/missing-Tesseract warnings;
+- PDF and PNG runbook parsing and action extraction;
+- root-cause attribution (not the loudest service) for 3 fault types, deploy evidence wording, and concurrent `snapshot()`/`approve()` thread safety;
+- startup port checks, `RL_START_TIMEOUT`, `.env` / `RL_APPROVERS` validation, `401` / `409` / `200` approval & `Clear history` auth, SQLite history persistence, and mocked Gemini summary (success, timeout retry, error, disabled).
 
 ---
 
@@ -145,11 +154,11 @@ It exits non-zero on any failure and runs three checks in sequence:
 | PS5 requirement | Where it is met |
 |---|---|
 | Read live log streams from several services at the same time | `analyzer/ingest.py`: one tailing thread per `*.log`, new streams discovered automatically |
-| Read architecture diagrams and runbooks (PDFs or images) | `analyzer/knowledge.py`: parses the vector diagram PDF (boxes, lines, arrow heads) into a dependency graph, and runbook PDFs into fields with TF-IDF retrieval. **Only PDFs are supported**; images are not (see Limitations) |
-| Identify the service that failed first, not just the loudest | `analyzer/engine.py`: own-fault vs dependency attribution, onset ordering and caller blame. The dashboard says explicitly when the loudest service is not the root cause |
+| Read architecture diagrams and runbooks (PDFs or images) | `analyzer/knowledge.py`: parses vector PDFs (boxes, lines, arrow heads) and `.png`/`.jpg` images via OpenCV + Tesseract OCR (`RL_DOCS_SOURCE=image`), with UI warnings if edges are missing or OCR confidence is low |
+| Identify the service that failed first, not just the loudest | `analyzer/engine.py`: own-fault vs dependency attribution, onset ordering and caller blame. The dashboard says explicitly when the loudest service is not the root cause. Optional `analyzer/summary.py` adds a plain-English Gemini summary without affecting diagnosis |
 | Show affected services and users (blast radius) | Upstream closure from the diagram, plus distinct failed users, failed requests and per-endpoint error rates since onset |
 | Suggest a fix or rollback with one click, and show what it will do before anything runs | `analyzer/remediation.py`: plan with command, steps, changes, impact and verification, plus a confirmation dialog |
-| Never run a fix without the engineer's approval | `Executor.approve()` is the only code path that executes anything; it is covered by tests |
+| Never run a fix without the engineer's approval | `Executor.approve()` is the only execution path; HTTP `approve`/`reject`/`Clear history` require `X-Approver-Token` when `RL_APPROVERS` is set, and audit + `/api/report` persist in SQLite (`runtime/rootlens.db`) |
 | Demo: at least 4 services broken on purpose | 6 services and 4 scenarios |
 | Demo: time from failure to correct diagnosis | Shown on the incident card and in the report (`/api/report`) |
 | Demo: suggested fix and the system recovering | Timeline: diagnosis → approval → executed → recovered, with time to recovery |
@@ -157,24 +166,29 @@ It exits non-zero on any failure and runs three checks in sequence:
 ## Project layout
 ```
 rootlens/
-  config.py              demo system definition (used only to run the demo; not read by the analyzer)
+  config.py              demo system definition + .env / RL_APPROVERS / timeout loaders
   services/app.py        the generic microservice (JSON logs, fault behaviour)
-  platform/              orchestrator (start/stop/restart/deploy), load generator, scenarios
-  analyzer/              ingest, knowledge (PDFs), engine (detection + RCA + blast radius), remediation
-  docsgen.py             generates docs/architecture.pdf and docs/runbooks/*.pdf
+  platform/              orchestrator (ports, Windows Job Object, start/stop/restart/deploy), loadgen, scenarios
+  analyzer/              ingest, knowledge (PDF + image OCR), engine (detection + RCA + blast radius), remediation, summary (optional Gemini)
+  storage.py             SQLite repository for persistent resolved incidents and audit records
+  docsgen.py             generates docs/*.pdf and optional PNG images (--images)
   server.py, static/     dashboard (FastAPI + Server-Sent Events + vanilla JS)
-docs/                    the PDFs the analyzer reads
+docs/                    architecture diagram and runbooks (PDFs and optional PNGs)
+documentation/           demo script (DEMO_SCRIPT.md)
+scripts/check.py         one-command compileall + pytest + 60s smoke verification
 scripts/evaluate.py      repeated break/diagnose/fix measurement
 tests/                   unit tests
+Dockerfile, docker-compose.yml, .dockerignore
+requirements.txt, requirements-lock.txt, .env.example
 ```
 
 ## Limitations (say these honestly in the demo)
-- **Images are not supported.** Diagrams must be vector PDFs with labelled boxes and arrows, and runbooks must be text PDFs. A scanned image would need OCR or a vision model; that is listed under future work.
+- **Image OCR targets clean box-and-arrow diagrams.** `.png`/`.jpg` diagrams and runbooks work via OpenCV + Tesseract OCR, but hand-drawn sketches, curved connectors, or low-DPI/skewed scans are not reliably supported (warnings appear in the Knowledge card if boxes/edges are missed or OCR confidence is below 70%).
+- **Optional AI summary requires internet and an API key.** When `GEMINI_API_KEY` is unset or unreachable, the AI summary is omitted; it never decides the root cause, ranking, or remediation plan.
 - **The demo system is small and local.** Thresholds (a 4 s window, 15 s warm-up) were tuned for it. A real deployment would read from Loki, Elasticsearch or Kafka instead of local files.
 - **Only restart and rollback can be automated.** Runbooks with other actions produce a manual plan.
 - **Root-cause attribution depends on services logging the dependency that failed**, which is common practice but not universal.
 
 ## Future work
-- OCR or a local vision model to read diagram images.
-- An optional LLM to write the incident summary (the diagnosis itself stays deterministic).
+- Vision-model or sketch-tolerant parsing for hand-drawn diagram images.
 - Connectors for Kubernetes rollouts and real log backends.

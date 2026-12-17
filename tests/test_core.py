@@ -596,6 +596,32 @@ def test_summary_timeout_and_invalid_response(tmp_path, monkeypatch):
         assert summarize_incident(_sample_inc(), client=client) == (None, None)
 
 
+def test_summary_timeout_then_success_on_retry(tmp_path, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.delenv("RL_AI_DISABLED", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-secret-key")
+    monkeypatch.setenv("RL_LLM_TIMEOUT", "7.5")
+
+    attempts = []
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(request.extensions.get("timeout"))
+        if len(attempts) == 1:
+            raise httpx.TimeoutException("first attempt timed out", request=request)
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": "Recovered on retry."}]}}]
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(retry_handler)) as client:
+        text, model = summarize_incident(_sample_inc(), client=client)
+
+    assert len(attempts) == 2
+    assert text == "Recovered on retry."
+    assert model == DEFAULT_GEMINI_MODEL
+
+
 def test_summary_runs_once_and_persists_in_history(docs, tmp_path, monkeypatch):
     from rootlens.analyzer.engine import _inc
     from rootlens.runtime import Runtime
