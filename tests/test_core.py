@@ -672,3 +672,128 @@ def test_summary_runs_once_and_persists_in_history(docs, tmp_path, monkeypatch):
     assert loaded[0]["ai_summary"] == "Summary text for incident."
     assert loaded[0]["ai_model"] == "gemini-3.5-flash-lite"
     rt.storage.close()
+
+
+def test_clock_jump_pause_relearns_without_incident(docs):
+    topo, _ = docs
+    sim = Sim(topo)
+    sim.run(20)
+    assert sim.eng.incident is None
+
+    # Jump fake clock by 3600s and tick once before traffic, then resume healthy traffic
+    sim.t += 3600.0
+    sim.eng.tick()
+    assert sim.eng.snapshot()["resuming"] is True
+    assert sim.eng.incident is None
+
+    sim.run(5)
+    assert sim.eng.snapshot()["resuming"] is True
+    assert sim.eng.incident is None
+
+    sim.run(10)
+    assert sim.eng.snapshot()["resuming"] is False
+    assert sim.eng.incident is None
+
+
+def test_open_incident_self_resolves_after_20s(docs):
+    topo, _ = docs
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+    assert sim.eng.incident is not None and sim.eng.incident.root == "ledger"
+
+    # Fault clears on its own without any approval (4s window clears, then 20s healthy)
+    sim.fault = None
+    sim.run(15)
+    assert sim.eng.incident is not None  # < 20s healthy so far
+
+    sim.run(11)
+    assert sim.eng.incident is None
+    assert len(sim.eng.resolved) == 1
+    res = sim.eng.resolved[0]
+    assert res.status == "cleared without action"
+    assert res.plan is None
+    assert any("Cleared without action" in msg for _, msg in res.timeline)
+
+
+def test_dismiss_requires_token_and_audits(docs, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setenv("RL_APPROVERS", "avira:tok-a,judge:tok-j")
+    topo, ix = docs
+    sim = Sim(topo)
+    sim.run(20)
+    sim.fault = "ledger_slow"
+    sim.run(6)
+
+    class FakeOrch:
+        calls = []
+        def restart(self, s): self.calls.append(("restart", s))
+        def rollback(self, s, v): self.calls.append(("rollback", s, v))
+
+    with sim.eng.lock:
+        sim.eng.incident.plan = build_plan(sim.eng.incident, ix, {})
+    ex = Executor(FakeOrch(), sim.eng)
+
+    class FakeRuntime:
+        def __init__(self):
+            self.engine = sim.eng
+            self.executor = ex
+
+        def state(self):
+            with self.engine.lock:
+                snap = self.engine.snapshot()
+                audit = list(self.executor.audit[-20:])
+            return {**snap, "audit": audit, "approval_protected": bool(get_approvers())}
+
+    monkeypatch.setattr(server, "rt", FakeRuntime())
+    client = TestClient(server.app)
+
+    assert client.post("/api/incident/dismiss").status_code == 401
+    assert client.post("/api/incident/dismiss", headers={"X-Approver-Token": "wrong"}).status_code == 401
+    assert sim.eng.incident is not None
+
+    ok = client.post("/api/incident/dismiss", headers={"X-Approver-Token": "tok-a"})
+    assert ok.status_code == 200
+    assert sim.eng.incident is None
+    assert len(sim.eng.resolved) == 1
+    assert sim.eng.resolved[0].status == "dismissed"
+    assert sim.eng.resolved[0].plan is None
+    assert ex.audit[-1]["decision"] == "dismissed" and ex.audit[-1]["by"] == "avira"
+    rep = client.get("/api/report").text
+    assert "dismissed" in rep and "by avira" in rep
+    assert FakeOrch.calls == []
+
+
+def test_chaos_event_older_than_60s_not_linked():
+    from rootlens.runtime import Runtime
+
+    rt = object.__new__(Runtime)
+    rt.run_started_at = 1000.0
+    old_chaos = [{"ts": 1000.0, "scenario": "inventory-db-pool", "expected_root": "inventory"}]
+
+    stale_inc = {"onset": 1100.0, "diagnosed_at": 1103.0, "root": "orders"}
+    rt._enrich_incident(stale_inc, old_chaos)
+    assert "injected" not in stale_inc
+    assert "time_to_diagnosis_s" not in stale_inc
+
+    fresh_inc = {"onset": 1050.0, "diagnosed_at": 1052.5, "root": "inventory"}
+    rt._enrich_incident(fresh_inc, old_chaos)
+    assert fresh_inc["injected"]["scenario"] == "inventory-db-pool"
+    assert fresh_inc["time_to_diagnosis_s"] == 52.5
+
+
+def test_symptom_guard_blocks_empty_incident(docs):
+    from rootlens.analyzer.engine import Health
+
+    topo, _ = docs
+    eng = Engine(topo, clock=lambda: 1000.0)
+    h = Health(service="orders", anomalies=["silent"], state="anomalous", silent_for=10.0)
+    assert not eng._has_concrete_symptom("orders", h, {}, 1000.0)
+    # 1 random timeout is still blocked; >=2 caller reach failures is allowed
+    blame1 = {("gateway", "orders"): {"count": 1, "kinds": {"timeout": 1}}}
+    assert not eng._has_concrete_symptom("orders", h, blame1, 1000.0)
+    blame2 = {("gateway", "orders"): {"count": 2, "kinds": {"connection_refused": 2}}}
+    assert eng._has_concrete_symptom("orders", h, blame2, 1000.0)

@@ -71,7 +71,7 @@ function drawTable() {
 }
 
 function drawScenarios() {
-  const busy = !!S.incident || S.warming_up;
+  const busy = !!S.incident || S.warming_up || !!S.resuming;
   $("#scenarios").innerHTML = Object.entries(S.scenarios).map(([k, v]) =>
     `<button class="scn" data-k="${esc(k)}" ${busy ? "disabled" : ""} title="${esc(v.description)}"><b>${esc(v.title)}</b><span>${esc(v.description)}</span></button>`).join("");
   document.querySelectorAll("button.scn").forEach((b) => (b.onclick = async () => {
@@ -79,17 +79,28 @@ function drawScenarios() {
   }));
 }
 
+function openConfirm(action, planId, cmdText, impactText) {
+  pendingAction = action;
+  pendingPlan = planId;
+  $("#confirm-cmd").textContent = cmdText;
+  $("#confirm-impact").textContent = impactText;
+  $("#confirm-token").value = getToken();
+  $("#confirm-token-note").textContent = S.approval_protected === false ? "(optional — approval not protected)" : "(required)";
+  $("#confirm").showModal();
+}
+
 function drawIncident() {
   const inc = S.incident;
   $("#no-incident").hidden = !!inc; $("#incident").hidden = !inc;
   if (!inc) {
-    $("#watching").textContent = S.warming_up ? "Learning normal behaviour from the logs (about 15 s)…"
+    $("#watching").textContent = S.resuming ? "Resumed after a pause - re-learning normal behaviour…"
+      : S.warming_up ? "Learning normal behaviour from the logs (about 15 s)…"
       : `Watching ${S.streams.length} live log streams. Break something with the demo controls.`;
     return;
   }
   $("#inc-root").textContent = inc.root;
   $("#inc-sub").textContent = `incident ${inc.id} · first anomaly ${fmtT(inc.onset)} · diagnosed ${fmtT(inc.diagnosed_at)} · ${inc.status}`;
-  $("#k-ttd").textContent = inc.time_to_diagnosis_s != null ? inc.time_to_diagnosis_s.toFixed(1) + " s" : (inc.diagnosed_at - inc.onset).toFixed(1) + " s*";
+  $("#k-ttd").textContent = inc.time_to_diagnosis_s != null ? inc.time_to_diagnosis_s.toFixed(1) + " s" : "-";
   $("#k-conf").textContent = Math.round(inc.confidence * 100) + "%";
   $("#k-users").textContent = inc.blast.users_affected;
   const l = inc.loudest;
@@ -134,28 +145,29 @@ function drawPlan(inc) {
     <dt>Changes</dt><dd>${esc(p.changes)}</dd><dt>Impact</dt><dd>${esc(p.impact)}</dd><dt>Verify</dt><dd>${esc(p.verify)}</dd></dl>
     ${p.warnings.map((w) => `<div class="warnbox">⚠ ${esc(w)}</div>`).join("")}
     <div class="btns">${fixing ? `<span class="muted">${inc.status === "fixing" ? "Fix running / waiting for recovery…" : ""}</span>` :
-      `<button class="ghost" id="btn-reject">Reject</button>${p.automatable ? `<button class="primary" id="btn-approve">Review &amp; approve fix</button>` : ""}`}</div></div>`;
+      `<button class="ghost" id="btn-dismiss">Dismiss as false alarm</button><button class="ghost" id="btn-reject">Reject</button>${p.automatable ? `<button class="primary" id="btn-approve">Review &amp; approve fix</button>` : ""}`}</div></div>`;
   if (!fixing) {
+    $("#btn-dismiss").onclick = () => openConfirm(
+      "dismiss", p.id, "Dismiss current incident as a false alarm",
+      "Closes the incident without executing any remediation."
+    );
     $("#btn-reject").onclick = async () => {
       try { toast((await post(`/api/plan/${p.id}/reject`, getToken())).message); }
       catch (e) { toast(e.message); }
     };
     const a = $("#btn-approve");
-    if (a) a.onclick = () => {
-      pendingAction = "approve";
-      pendingPlan = p.id; $("#confirm-cmd").textContent = p.command;
-      $("#confirm-impact").textContent = p.changes + " " + p.impact;
-      $("#confirm-token").value = getToken();
-      $("#confirm-token-note").textContent = S.approval_protected === false ? "(optional — approval not protected)" : "(required)";
-      $("#confirm").showModal();
-    };
+    if (a) a.onclick = () => openConfirm("approve", p.id, p.command, p.changes + " " + p.impact);
   }
 }
 
 function drawHistory() {
-  $("#hist tbody").innerHTML = S.resolved.slice().reverse().map((i) => `<tr><td>${esc(fmtRun(i.run_started_at))}</td><td>${esc(i.injected?.scenario || "-")}</td><td><b>${esc(i.root)}</b></td>
+  $("#hist tbody").innerHTML = S.resolved.slice().reverse().map((i) => {
+    const tag = i.status === "cleared without action" ? ' <span class="muted">(cleared without fix)</span>'
+      : i.status === "dismissed" ? ' <span class="muted">(dismissed)</span>' : "";
+    return `<tr><td>${esc(fmtRun(i.run_started_at))}</td><td>${esc(i.injected?.scenario || "-")}</td><td><b>${esc(i.root)}</b>${tag}</td>
     <td>${i.correct === undefined ? "-" : i.correct ? "✅" : "❌"}</td><td class="num">${i.time_to_diagnosis_s ?? "-"}</td>
-    <td>${esc(i.plan?.command || "-")}</td><td class="num">${i.time_to_recovery_s ?? "-"}</td></tr>`).join("") || `<tr><td colspan="7" class="muted">none yet</td></tr>`;
+    <td>${esc(i.plan?.command || "-")}</td><td class="num">${i.time_to_recovery_s ?? "-"}</td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="muted">none yet</td></tr>`;
 }
 
 function drawKB() {
@@ -176,35 +188,33 @@ function drawKB() {
 
 function render() {
   const st = $("#status"), inc = S.incident;
-  if (S.warming_up) { st.className = "pill warn"; st.textContent = "Learning baseline"; }
+  if (S.resuming) { st.className = "pill warn"; st.textContent = "Resumed after a pause - re-learning normal behaviour"; }
+  else if (S.warming_up) { st.className = "pill warn"; st.textContent = "Learning baseline"; }
   else if (!inc) { st.className = "pill ok"; st.textContent = "All systems normal"; }
   else if (inc.status === "fixing") { st.className = "pill warn"; st.textContent = "Fix in progress"; }
   else { st.className = "pill bad"; st.textContent = "Incident: " + inc.root; }
   $("#meta").textContent = `${S.streams.length} log streams · ${S.lines_ingested.toLocaleString()} lines ingested · up ${Math.round(S.uptime)} s`;
   $("#auth-warn").hidden = S.approval_protected !== false;
   drawTopo(); drawTable(); drawIncident(); drawHistory();
-  const key = JSON.stringify([!!inc, S.warming_up]);
+  const key = JSON.stringify([!!inc, S.warming_up, !!S.resuming]);
   if (drawScenarios._k !== key) { drawScenarios(); drawScenarios._k = key; }
   if (!drawKB._done) { drawKB(); drawKB._done = true; }
 }
 
 function onState(s) { S = s; render(); }
 
-$("#btn-clear-hist").onclick = () => {
-  pendingAction = "clear";
-  pendingPlan = null;
-  $("#confirm-cmd").textContent = "Clear all stored resolved incidents and audit history";
-  $("#confirm-impact").textContent = "Removes persisted history from the local database.";
-  $("#confirm-token").value = getToken();
-  $("#confirm-token-note").textContent = S.approval_protected === false ? "(optional — approval not protected)" : "(required)";
-  $("#confirm").showModal();
-};
+$("#btn-clear-hist").onclick = () => openConfirm(
+  "clear", null, "Clear all stored resolved incidents and audit history",
+  "Removes persisted history from the local database."
+);
 $("#confirm-no").onclick = () => $("#confirm").close();
 $("#confirm-yes").onclick = async () => {
   const tok = $("#confirm-token").value.trim();
   saveToken(tok);
   $("#confirm").close();
-  const url = pendingAction === "clear" ? "/api/history/clear" : `/api/plan/${pendingPlan}/approve`;
+  const url = pendingAction === "clear" ? "/api/history/clear"
+    : pendingAction === "dismiss" ? "/api/incident/dismiss"
+    : `/api/plan/${pendingPlan}/approve`;
   try { toast((await post(url, tok)).message); } catch (e) { toast(e.message); }
 };
 

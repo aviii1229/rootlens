@@ -59,7 +59,10 @@ class Runtime:
 
     def _enrich_incident(self, inc: dict, chaos: list[dict]):
         inc.setdefault("run_started_at", self.run_started_at)
-        before = [c for c in chaos if c["ts"] <= inc["diagnosed_at"]]
+        before = [
+            c for c in chaos
+            if c["ts"] <= inc["diagnosed_at"] and inc["onset"] - c["ts"] <= 60.0
+        ]
         if before:
             c = before[-1]
             inc["injected"] = c

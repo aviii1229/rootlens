@@ -109,6 +109,28 @@ class Executor:
             self.on_audit(dict(entry))
         return True, "Rejected. Nothing was run."
 
+    def dismiss(self, approver: str = "on-call engineer"):
+        with self.engine.lock:
+            inc = self.engine.incident
+            if inc is None or inc.status != "open":
+                return False, "No open incident to dismiss."
+            now = time.time()
+            plan_id = (inc.plan or {}).get("id") or inc.id
+            inc.status = "dismissed"
+            inc.recovered_at = now
+            inc.plan = None
+            inc.timeline.append((now, f"Dismissed as false alarm by {approver}"))
+            entry = {"ts": now, "incident": inc.id, "plan": plan_id,
+                     "decision": "dismissed", "by": approver}
+            self.audit.append(entry)
+            self.engine.resolved.append(inc)
+            self.engine.incident = None
+            self.engine.cooldown_until = now + 4.0
+            self.engine._no_anom_since = None
+        if self.on_audit:
+            self.on_audit(dict(entry))
+        return True, f"Dismissed by {approver}."
+
     def _run(self, inc, plan):
         try:
             if plan["action"] == "rollback":

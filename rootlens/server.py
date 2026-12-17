@@ -85,6 +85,15 @@ def reject(plan_id: str, x_approver_token: str | None = Header(default=None, ali
     return {"ok": ok, "message": msg}
 
 
+@app.post("/api/incident/dismiss")
+def dismiss_incident(x_approver_token: str | None = Header(default=None, alias="X-Approver-Token")):
+    approver = _require_approver(x_approver_token)
+    ok, msg = rt.executor.dismiss(approver=approver)
+    if not ok:
+        raise HTTPException(409, msg)
+    return {"ok": True, "message": msg}
+
+
 @app.post("/api/break/{scenario}")
 def break_it(scenario: str):
     if rt.engine.incident is not None:
@@ -119,9 +128,14 @@ def report():
     out += ["| # | Run | Injected failure | Diagnosed root | Correct | Failure -> diagnosis (s) | Fix | Fix -> recovered (s) |",
             "|---|---|---|---|---|---|---|---|"]
     for n, i in enumerate(incs, 1):
+        root_col = i["root"]
+        if i.get("status") == "cleared without action":
+            root_col = f"{root_col} (cleared without fix)"
+        elif i.get("status") == "dismissed":
+            root_col = f"{root_col} (dismissed)"
         out.append(f"| {n} | {_run_t(i.get('run_started_at'))} | {i.get('injected', {}).get('scenario', '-')} | "
-                   f"{i['root']} | {'yes' if i.get('correct') else 'no' if 'correct' in i else '-'} | "
-                   f"{i.get('time_to_diagnosis_s', '-')} | {(i.get('plan') or {}).get('command', '-')} | "
+                   f"{root_col} | {'yes' if i.get('correct') else 'no' if 'correct' in i else '-'} | "
+                   f"{i.get('time_to_diagnosis_s', '-')} | {(i.get('plan') or {}).get('command') or '-'} | "
                    f"{i.get('time_to_recovery_s', '-')} |")
     for n, i in enumerate(incs, 1):
         out += ["", f"## Incident {n}: {i['root']} ({i['status']}, run {_run_t(i.get('run_started_at'))})", "", "Evidence:"]
@@ -134,7 +148,9 @@ def report():
                     f"{b['users_affected']} users affected; {b['failed_requests']} failed requests", "", "Timeline:"]
         out += [f"- {_t(e['ts'])} {e['text']}" for e in i["timeline"]]
     out += ["", "## Approval audit"] + [
-        f"- {_t(a['ts'])} [run {_run_t(a.get('run_started_at'))}] {a['decision']} {a.get('command', a['plan'])} by {a['by']}"
+        f"- {_t(a['ts'])} [run {_run_t(a.get('run_started_at'))}] {a['decision']} "
+        f"{a.get('command') or ('incident ' + str(a.get('incident')) if a['decision'] == 'dismissed' else a['plan'])} "
+        f"by {a['by']}"
         for a in s["audit"]
     ]
     return "\n".join(out)

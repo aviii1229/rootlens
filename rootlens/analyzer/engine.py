@@ -23,6 +23,8 @@ WINDOW = 4.0          # seconds of recent logs used to judge current health
 WARMUP = 12.0         # seconds of healthy traffic needed to learn a baseline
 SILENCE = 3.0         # no logs for this long = silent
 HISTORY = 180.0       # seconds of events kept in memory
+PAUSE_GAP = 5.0       # tick gap above this indicates sleep/pause
+SELF_RESOLVE_S = 20.0 # close open incident if no service is anomalous for this long
 
 
 def _p95(xs):
@@ -93,9 +95,10 @@ class Incident:
 
 
 class Engine:
-    def __init__(self, topology, clock=time.time):
+    def __init__(self, topology, clock=time.time, mono_clock=time.monotonic):
         self.topo = topology
         self.clock = clock
+        self.mono_clock = mono_clock
         self.events: dict[str, deque] = defaultdict(deque)
         self.last_seen: dict[str, float] = {}
         self.first_seen: dict[str, float] = {}
@@ -107,6 +110,10 @@ class Engine:
         self.resolved: list[Incident] = []
         self._streak = (None, 0)
         self.cooldown_until = 0.0
+        self._last_tick_wall: float | None = None
+        self._last_tick_mono: float | None = None
+        self.paused_until: float = 0.0
+        self._no_anom_since: float | None = None
 
     # ------------------------------------------------------------ ingest
     def add(self, ev: dict):
@@ -143,7 +150,11 @@ class Engine:
         h.silent_for = now - self.last_seen.get(svc, now)
         h.version = self.versions[svc][-1][1] if self.versions[svc] else ""
         b = self.baselines[svc]
-        learned = b.samples > 0 and now - self.first_seen.get(svc, now) >= WARMUP
+        learned = (
+            b.samples > 0
+            and now - self.first_seen.get(svc, now) >= WARMUP
+            and now >= self.paused_until
+        )
         if not learned:
             h.state = "learning"
             return h
@@ -183,10 +194,32 @@ class Engine:
             onset = t
         return onset
 
+    def _handle_pause(self, now: float):
+        cutoff = now - 1.0
+        for svc in list(self.events):
+            fresh = deque(e for e in self.events[svc] if e["ts"] >= cutoff)
+            if fresh:
+                self.events[svc] = fresh
+            else:
+                del self.events[svc]
+        self.last_seen = {s: t for s, t in self.last_seen.items() if t >= cutoff}
+        self.first_seen = {s: self.events[s][0]["ts"] for s in self.events if self.events[s]}
+        self.paused_until = now + WARMUP
+        self._streak = (None, 0)
+        self._no_anom_since = None
+
     # ------------------------------------------------------------ evaluate
     def tick(self):
         now = self.clock()
+        mono_now = self.mono_clock()
         with self.lock:
+            if self._last_tick_wall is not None and (
+                abs(now - self._last_tick_wall) > PAUSE_GAP
+                or (mono_now - self._last_tick_mono) > PAUSE_GAP
+            ):
+                self._handle_pause(now)
+            self._last_tick_wall = now
+            self._last_tick_mono = mono_now
             for svc in self.events:
                 while self.events[svc] and self.events[svc][0]["ts"] < now - HISTORY:
                     self.events[svc].popleft()
@@ -260,6 +293,21 @@ class Engine:
         out.sort(key=lambda r: (-r["score"], r["onset"]))
         return out
 
+    def _has_concrete_symptom(self, svc: str, h: Health, blame: dict, now: float) -> bool:
+        own_errors = sum(
+            1 for e in self._recent(svc, now, WINDOW)
+            if e.get("status", 0) >= 500 and e.get("kind") != "dependency_error"
+        )
+        if "errors" in h.anomalies and own_errors > 0:
+            return True
+        if "latency" in h.anomalies:
+            return True
+        caller_fail = sum(
+            b["kinds"].get("connection_refused", 0) + b["kinds"].get("timeout", 0)
+            for (_c, d), b in blame.items() if d == svc
+        )
+        return ("silent" in h.anomalies or "unreachable" in h.anomalies) and caller_fail >= 2
+
     # ------------------------------------------------------------ incident
     def _lifecycle(self, ranking, health, blame, now):
         inc = self.incident
@@ -269,7 +317,8 @@ class Engine:
                 return
             top = ranking[0]
             margin = top["score"] - (ranking[1]["score"] if len(ranking) > 1 else 0)
-            if top["score"] >= 0.65 and margin >= 0.2:
+            h_top = health.get(top["service"], Health(top["service"]))
+            if top["score"] >= 0.65 and margin >= 0.2 and self._has_concrete_symptom(top["service"], h_top, blame, now):
                 name, n = self._streak
                 self._streak = (top["service"], n + 1 if name == top["service"] else 1)
                 if self._streak[1] >= 2:
@@ -277,9 +326,23 @@ class Engine:
             else:
                 self._streak = (None, 0)
             return
-        # refresh evidence and blast radius until a fix is approved, then freeze them
+        # refresh evidence and blast radius while anomalous; self-resolve after 20s healthy
         if inc.status == "open":
-            self._describe(inc, ranking, health, blame, now)
+            if any(h.anomalous for h in health.values()):
+                self._no_anom_since = None
+                self._describe(inc, ranking, health, blame, now)
+            else:
+                if self._no_anom_since is None:
+                    self._no_anom_since = now
+                elif now - self._no_anom_since >= SELF_RESOLVE_S:
+                    inc.status = "cleared without action"
+                    inc.recovered_at = now
+                    inc.plan = None
+                    inc.timeline.append((now, "Cleared without action: no anomalous service for 20 s"))
+                    self.resolved.append(inc)
+                    self.incident = None
+                    self._no_anom_since = None
+                    self.cooldown_until = now + 8.0
         if inc.status == "fixing":
             root_ok = not health.get(inc.root, Health(inc.root)).anomalous
             gw = [e for e in self._recent(self._entry(), now, 5.0) if "status" in e]
@@ -404,10 +467,12 @@ class Engine:
 
     # ------------------------------------------------------------ snapshot
     def snapshot(self):
+        now = self.clock()
         with self.lock:
             return {"health": {s: vars(h) | {"anomalous": h.anomalous} for s, h in self.health.items()},
                     "incident": _inc(self.incident),
-                    "resolved": [_inc(i) for i in self.resolved[-5:]]}
+                    "resolved": [_inc(i) for i in self.resolved[-5:]],
+                    "resuming": bool(now < self.paused_until)}
 
 
 def _inc(i):
